@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <!-- Monotone G-Spot Active Icon -->
+  <circle cx="32" cy="32" r="30" stroke="#FFFFFF" stroke-width="2" stroke-opacity="0.2"/>
+  <circle cx="32" cy="32" r="26" fill="#1A1A1A" stroke="#FFFFFF" stroke-width="2"/>
+  <!-- Stylized Monotone G and Central Dot -->
+  <path d="M 32 16 C 23.16 16 16 23.16 16 32 C 16 40.84 23.16 48 32 48 C 39.5 48 45.7 42.8 47.4 35.8 L 32 35.8 L 32 29.8 L 53.6 29.8 C 53.9 30.8 54 31.9 54 33 C 54 45.15 44.15 55 32 55 C 19.3 55 9 44.7 9 32 C 9 19.3 19.3 9 32 9 C 38.3 9 44 11.5 48.2 15.6 L 43.6 20.2 C 40.7 17.6 36.6 16 32 16 Z" fill="#FFFFFF"/>
+  <circle cx="32" cy="32" r="4.5" fill="#FFFFFF"/>
+</svg>

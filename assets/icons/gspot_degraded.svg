@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <!-- Monotone G-Spot Degraded (Partial Auth) Icon -->
+  <circle cx="32" cy="32" r="30" stroke="#FFFFFF" stroke-width="2" stroke-dasharray="4 4" stroke-opacity="0.4"/>
+  <circle cx="32" cy="32" r="26" fill="#1A1A1A" stroke="#FFFFFF" stroke-width="2" stroke-opacity="0.6"/>
+  <!-- Partial Ring / Half Indicator -->
+  <path d="M 32 16 C 23.16 16 16 23.16 16 32 C 16 40.84 23.16 48 32 48" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/>
+  <!-- Stylized Warning Bar / Dot -->
+  <rect x="30" y="22" width="4" height="12" rx="2" fill="#FFFFFF"/>
+  <circle cx="32" cy="40" r="2.5" fill="#FFFFFF"/>
+</svg>
