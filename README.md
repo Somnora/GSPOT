@@ -17,10 +17,12 @@ G-Spot is a lightweight, cross-platform system tray application for macOS, Windo
     - **Solid Yellow (`#FBBC05`):** Partial authentication (only one set of tokens is active).
     - **Solid Red (`#EA4335`):** Both tokens are expired, missing, or disconnected.
     - **Solid Blue (`#4285F4`):** Initializing / actively refreshing.
-- **Dynamic Tooltips:** Hover displays `G-Spot: Active`, `G-Spot: Partial Auth`, or `G-Spot: Expired` alongside the active project ID (e.g. `G-Spot: Active (my-project-id)`).
+    - **Solid Gray (`#80868B`):** Offline — no network reachable, so credential status is unknown. Distinguished from Red deliberately: a red icon on a plane is a false alarm, and false alarms train you to ignore the icon.
+- **Dynamic Tooltips:** Hover displays `G-Spot: Active`, `G-Spot: Partial Auth`, `G-Spot: Expired`, or `G-Spot: Offline (no network)` alongside the active project ID (e.g. `G-Spot: Active (my-project-id)`).
 - **Identity & Token Expiry Header:** Shows the authenticated Google account email and remaining token lifetime (e.g., `Account: dev@company.com (~48m left)`).
 - **Proactive Desktop Notifications & Interactive Modal Popups:**
-  - Fires native OS desktop notification banners whenever authentication drops from Green to Yellow/Red.
+  - Fires native OS desktop notification banners whenever authentication drops from Green to Yellow/Red — **and on the first check after launch**, since opening your laptop to a session that died overnight is the most common way this bites you.
+  - Stays quiet when the cause is simply no network: G-Spot will not ask you to re-authenticate against a server it can't reach.
   - Automatically pops up an **Interactive System Modal Alert Dialog** with a 1-click `[Re-Authenticate Now]` action button when authentication is lost, immediately opening the terminal login flow.
   - Toggleable via `Popup on Auth Loss: [ON/OFF]` with an instant preview action `Test Auth Loss Popup Now`.
 - **One-Click Re-Authentication:** "Connect All (User + ADC)" launches your native terminal emulator (`Terminal.app` on macOS, Command Prompt / PowerShell on Windows, or standard Linux emulators) to run `gcloud auth login && gcloud auth application-default login` interactively.
@@ -36,24 +38,41 @@ To keep the primary tray menu lightweight and clutter-free, pro-developer utilit
   export GOOGLE_APPLICATION_CREDENTIALS="/path/to/application_default_credentials.json"
   export VERTEX_AI_PROJECT="active-project-id"
   ```
-- **Run Agent Health Doctor:** Runs a diagnostic scan verifying physical ADC file paths, token expiry, and detecting any conflicting environment variables (`GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_AUTH_ACCESS_TOKEN`).
+- **Run Agent Health Doctor:** Runs a diagnostic scan verifying physical ADC file paths, token expiry, network reachability, and detecting any conflicting environment variables (`GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_AUTH_ACCESS_TOKEN`). The full report is copied to your clipboard — a nine-field diagnostic doesn't fit in a notification banner.
 - **Switch SDK Profile / Config:** Submenu to list and activate named `gcloud` configuration profiles (`default`, `staging`, `production`).
 - **Billing & Spend Snapshot:** Real-time visibility into project billing account linkage and status, with automatic fallback when missing billing IAM permissions.
-- **Auto-Renew Tokens:** Toggleable background watcher that automatically triggers token renewal when fewer than 10 minutes remain.
+- **Auto-Renew Tokens:** Toggleable background watcher that performs a real non-interactive refresh (via `gcloud config config-helper --min-expiry`) when fewer than 10 minutes remain. If the refresh does not extend the token, the underlying session has expired and G-Spot says so rather than reporting a success it didn't achieve.
+- **Session Policy:** Direct links to the settings that actually govern how long your credentials live. Token lifetime is **not** a local setting — session length for Google Cloud (which covers the `gcloud` CLI and ADC, not just the web console) is a Google Workspace admin policy, configurable between 1 and 24 hours by someone holding the Security Settings privilege. G-Spot detects whether your active account belongs to a Workspace domain and either links you to the right admin page or explains why no such policy exists for a personal account.
 
 ---
 
 ## Installation
 
 ### Prerequisites
-- Python 3.9+
 - [Google Cloud SDK (`gcloud`)](https://cloud.google.com/sdk/docs/install) installed and initialized.
 
-### Setup
+### Windows — Download the `.exe` (Recommended)
+
+1. Download **`GSPOT.exe`** from the [latest GitHub Release](https://github.com/Somnora/GSPOT/releases) or find it directly in [`windows/GSPOT.exe`](windows/GSPOT.exe).
+2. Double-click **`GSPOT.exe`** to launch.
+3. G-Spot will appear in your Windows notification area / taskbar tray (bottom-right near the clock, or inside the `^` overflow menu).
+4. Both **left-click** and **right-click** open the status menu and quick switcher.
+
+### macOS — Download the `.dmg` (Recommended)
+
+1. Download `G-Spot-1.0.0.dmg` from the [latest GitHub Release](https://github.com/Somnora/GSPOT/releases).
+2. Open the `.dmg` and drag **G-Spot.app** into your **Applications** folder.
+3. Launch **G-Spot** from Launchpad or Spotlight.
+
+> **Note:** On first launch macOS may show a Gatekeeper warning since the app is not notarized. Right-click the app → **Open** → **Open** to bypass.
+
+### From Source (All Platforms)
+
+Requires **Python 3.9+**.
 
 ```bash
-# 1. Clone or navigate to the repository
-cd /path/to/G_Spot
+# 1. Clone the repository
+git clone https://github.com/Somnora/GSPOT.git && cd GSPOT
 
 # 2. Create and activate a virtual environment
 python3 -m venv .venv
@@ -66,6 +85,23 @@ pip install -r requirements.txt
 python main.py
 ```
 
+### Build Standalone Binaries Locally
+
+#### Windows (`.exe`):
+```powershell
+pip install pyinstaller
+.\windows\build_windows.bat
+# Output: dist\GSPOT.exe and windows\GSPOT.exe
+```
+
+#### macOS (`.dmg`):
+```bash
+pip install pyinstaller
+python macos/generate_icns.py   # Generate macOS .icns app icon
+pyinstaller macos/G-Spot.spec --noconfirm --clean
+bash macos/build_dmg.sh         # Output: dist/G-Spot-1.0.0.dmg
+```
+
 ### Command Line Options
 
 ```bash
@@ -74,7 +110,75 @@ python main.py --help
 #   -i, --interval SECONDS   Polling check interval in seconds (default: 300 / 5 minutes)
 #   --debug                  Enable verbose debug logging
 #   -v, --version            Display version information
+#
+# Headless mode (no tray, no display required):
+#   --status                 Print current status and exit 0
+#   --json                   With --status, print JSON instead of one line
+#   --check                  Exit 0 if at least --min-minutes remain, else 1
+#   --renew                  Force a non-interactive refresh; exit 0 on success
+#   --min-minutes N          Minutes required (--check: 30, --renew: 55)
 ```
+
+---
+
+## Headless / CI Usage
+
+`--status`, `--check` and `--renew` run without a tray and without a display. They
+never import `pystray`, so they work over SSH, in a container, or in CI where
+importing a GUI toolkit would raise.
+
+### Preflight gate
+
+The failure this tool exists to prevent is starting a long agent run on a token
+that dies halfway through. Gate the run instead of being notified about it:
+
+```bash
+python main.py --check --min-minutes 30 || python main.py --renew
+```
+
+Exit 0 means you have at least 30 minutes and can safely start. Exit 1 means the
+credential could not be brought up to that mark and only an interactive
+`gcloud auth login` will help.
+
+### Status
+
+```bash
+$ python main.py --status
+GREEN | you@example.com | my-project | ~42m left | user=ok adc=ok
+
+$ python main.py --status --json
+{
+  "state": "green",
+  "account": "you@example.com",
+  "project": "my-project",
+  "token_expiry_minutes": 42,
+  "adc_valid": true,
+  "user_valid": true,
+  "network_reachable": true
+}
+```
+
+`state` is one of `green`, `yellow`, `red`, `offline`, `searching`. JSON goes to
+stdout and diagnostics to stderr, so `--status --json 2>/dev/null` is safe to
+pipe straight into `jq`. `--status` always exits 0 — it reports, it does not gate.
+
+`network_reachable` is only actively probed when every auth check has already
+failed, so `true` means "not proven unreachable" rather than "just pinged".
+
+### Exit codes
+
+| Command | 0 | 1 |
+| --- | --- | --- |
+| `--status` | always | — |
+| `--check` | at least `--min-minutes` remain | too little time, expired, offline, unknown expiry, or no gcloud |
+| `--renew` | refreshed, or already above `--min-minutes` | refresh could not extend the credential |
+
+`--check` fails closed: anything it cannot positively verify is a failure, since
+a false pass costs you a dead agent run. Partial auth (one of user/ADC missing)
+still exits 0 if there is enough time, but prints a warning to stderr.
+
+`--renew` exits 0 when the token was already comfortable and gcloud declined to
+refresh it — that is the normal case in the one-liner above, not an error.
 
 ---
 
@@ -182,25 +286,70 @@ systemctl --user enable --now gspot.service
 ## Project Architecture
 
 ```
-G_Spot/
+G-Spot/
+├── .github/
+│   └── workflows/
+│       └── release.yml         # CI: Build .app, package .dmg, publish GitHub Release on tag
 ├── assets/
-│   └── icons/              # Monotone SVG icons (active, degraded, expired, actions)
+│   ├── icons/                  # Monotone SVG icons (active, degraded, expired, actions)
+│   ├── preview/                # Pre-rendered PNG previews of each icon state
+│   └── icon.icns               # macOS app icon bundle (generated by scripts/generate_icns.py)
 ├── gspot/
-│   ├── __init__.py         # Package metadata & tagline
-│   ├── clipboard.py        # Cross-platform clipboard copy helper (pbcopy / clip / xclip)
-│   ├── config.py           # State enums (GREEN/YELLOW/RED), polling constants, status dataclass
-│   ├── icons.py            # High-DPI supersampled Pillow dynamic tray icon generator
-│   ├── gcloud.py           # Subprocess wrappers for auth, ADC, projects, configs, and diagnostics
-│   ├── notifications.py    # Cross-platform desktop alert dispatcher with transition filters
-│   ├── terminal.py         # Native interactive terminal launcher for re-authentication
-│   └── app.py              # Pystray tray application loop & streamlined menu hierarchy
-├── main.py                 # CLI entrypoint & argument parsing
-├── requirements.txt        # Dependencies (pystray, Pillow, plyer)
-├── tests/                  # Unit test suite
+│   ├── __init__.py             # Package metadata & tagline
+│   ├── app.py                  # Pystray tray application loop & streamlined menu hierarchy
+│   ├── clipboard.py            # Cross-platform clipboard copy helper (pbcopy / clip / xclip)
+│   ├── config.py               # State enums (GREEN/YELLOW/RED), polling constants, status dataclass
+│   ├── gcloud.py               # Subprocess wrappers for auth, ADC, projects, configs, diagnostics
+│   ├── headless.py             # --status / --check / --renew CLI; imports no GUI dependencies
+│   ├── icons.py                # High-DPI 8x supersampled Pillow dynamic tray icon generator
+│   ├── notifications.py        # Desktop alert dispatcher + interactive modal popups
+│   ├── settings.py             # Persisted user preferences (~/.config/gspot/config.json)
+│   └── terminal.py             # Native interactive terminal launcher for re-authentication
+├── scripts/
+│   ├── generate_icns.py        # Renders app icon into macOS .iconset → .icns
+│   └── build_dmg.sh            # Packages G-Spot.app into a distributable .dmg installer
+├── tests/
 │   ├── __init__.py
-│   └── test_gcloud.py      # Mocks & assertions for state transitions, billing, and doctor
+│   ├── test_auth_lifecycle.py  # 40 tests for state transitions, offline handling, auto-renew
+│   ├── test_gcloud.py          # 25 tests for gcloud wrappers, billing, and the health doctor
+│   ├── test_headless.py        # 22 tests for headless exit codes and display independence
+│   └── test_settings.py        # 12 tests for preference persistence and corrupt-file fallback
+├── main.py                     # CLI entrypoint; dispatches headless mode before loading the tray
+├── G-Spot.spec                 # PyInstaller build specification
+├── requirements.txt            # Dependencies (pystray, Pillow, plyer)
 └── README.md
 ```
+
+---
+
+## Configuration
+
+Preferences you set from the tray menu (auto-renew, popup alerts, check interval) persist to:
+
+| Platform | Path |
+| --- | --- |
+| macOS / Linux | `~/.config/gspot/config.json` (respects `XDG_CONFIG_HOME`) |
+| Windows | `%APPDATA%\gspot\config.json` |
+
+The file is written atomically and is safe to edit by hand; out-of-range or malformed values fall
+back to defaults rather than preventing startup. `--interval` overrides the saved value for a
+single run without rewriting it.
+
+---
+
+## A note on token lifetime
+
+G-Spot cannot extend how long your credentials last, and neither can any other local tool. Access
+tokens live about an hour and refresh transparently; what actually kills a long agent run is the
+**session** behind them expiring. That session length is set by a Google Workspace administrator
+(Admin console → Security → Access and data control → Google Cloud session control), ranges from
+1 to 24 hours, and applies to the `gcloud` CLI and ADC just as much as to the web console. There
+is no gcloud flag or config property that changes it.
+
+What G-Spot does instead: refresh while refreshing still works, tell you clearly when it stops
+working, and put the relevant admin page one click away under **Developer & Agent Tools → Session
+Policy**. Personal `@gmail.com` accounts have no Workspace org and therefore no such policy — the
+menu says so rather than linking you to a page you'd get denied on.
 
 ---
 
@@ -210,6 +359,9 @@ G_Spot/
 source .venv/bin/activate
 python -m unittest discover -s tests -v
 ```
+
+The suite mocks every `gcloud` invocation and network call, so it runs without a Google Cloud SDK
+installation and without touching your real credentials.
 
 ---
 

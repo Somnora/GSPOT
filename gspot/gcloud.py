@@ -4,15 +4,21 @@ import json
 import logging
 import os
 import shutil
+import socket
 import subprocess
 import sys
-import urllib.request
-import urllib.parse
+import threading
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 from gspot.config import (
     AuthState,
+    DEFAULT_VERTEX_LOCATION,
+    CONNECTIVITY_PROBE_HOST,
+    CONNECTIVITY_PROBE_PORT,
+    CONNECTIVITY_PROBE_TIMEOUT_SECONDS,
+    DEFAULT_AUTO_RENEW_THRESHOLD_MINUTES,
+    SLOW_CALL_REFRESH_EVERY_N_POLLS,
     GSpotStatus,
     SUBPROCESS_TIMEOUT_SECONDS,
 )
@@ -108,39 +114,121 @@ def check_adc_auth() -> Tuple[bool, Optional[str]]:
     return False, None
 
 
-def get_token_expiry_minutes(token: Optional[str]) -> Optional[int]:
+def is_network_reachable(
+    host: str = CONNECTIVITY_PROBE_HOST,
+    port: int = CONNECTIVITY_PROBE_PORT,
+    timeout: float = CONNECTIVITY_PROBE_TIMEOUT_SECONDS,
+) -> bool:
     """
-    Queries Google OAuth2 tokeninfo endpoint to calculate remaining token lifetime in minutes.
+    Opens a bare TCP connection to Google's auth host to tell "offline" apart
+    from "credentials are dead".
+
+    Deliberately sends nothing: this is a reachability check, not a request, so
+    no token or account information leaves the machine.
     """
-    if not token:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError as e:
+        logger.debug("Connectivity probe to %s:%s failed: %s", host, port, e)
+        return False
+
+
+def _parse_expiry_to_minutes(expiry_value: str) -> Optional[int]:
+    """Converts an RFC3339/ISO timestamp into whole minutes remaining from now."""
+    if not expiry_value:
+        return None
+    try:
+        normalized = expiry_value.strip().replace("Z", "+00:00")
+        expiry_dt = datetime.fromisoformat(normalized)
+        if expiry_dt.tzinfo is None:
+            # gcloud has historically emitted naive UTC timestamps.
+            expiry_dt = expiry_dt.replace(tzinfo=timezone.utc)
+        remaining = (expiry_dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0, int(remaining // 60))
+    except (ValueError, TypeError) as e:
+        logger.debug("Could not parse token expiry %r: %s", expiry_value, e)
+        return None
+
+
+def get_credential_expiry_minutes(min_expiry_minutes: int = 0) -> Optional[int]:
+    """
+    Returns the minutes remaining on the active user credential.
+
+    Uses `gcloud config config-helper`, which reports the expiry locally instead
+    of round-tripping the live access token through a URL query string. Passing
+    a non-zero min_expiry_minutes makes gcloud refresh the credential when it
+    has less than that left, which is what actually powers auto-renew.
+    """
+    args = ["config", "config-helper", "--format=json"]
+    if min_expiry_minutes > 0:
+        args.append(f"--min-expiry={min_expiry_minutes}m")
+
+    code, stdout, stderr = run_gcloud_command(args)
+    if code == 0 and stdout:
+        try:
+            data = json.loads(stdout)
+            expiry = (data.get("credential") or {}).get("token_expiry", "")
+            minutes = _parse_expiry_to_minutes(expiry)
+            if minutes is not None:
+                return minutes
+        except (ValueError, AttributeError) as e:
+            logger.debug("Could not parse config-helper output: %s", e)
+    else:
+        logger.debug("config-helper unavailable (code=%s): %s", code, stderr)
+
+    return _get_adc_file_expiry_minutes()
+
+
+def _get_adc_file_expiry_minutes() -> Optional[int]:
+    """Fallback: read the expiry recorded in the local ADC JSON file."""
+    adc_path = get_effective_adc_path()
+    if not os.path.isfile(adc_path):
         return None
 
     try:
-        url = f"https://oauth2.googleapis.com/tokeninfo?access_token={urllib.parse.quote(token)}"
-        req = urllib.request.Request(url, headers={"User-Agent": "G-Spot-Monitor/1.0"})
-        with urllib.request.urlopen(req, timeout=3) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8"))
-                expires_in = int(data.get("expires_in", 0))
-                return max(0, expires_in // 60)
-    except Exception as e:
-        logger.debug("Could not query Google tokeninfo endpoint: %s", str(e))
+        with open(adc_path, "r", encoding="utf-8") as f:
+            adc_data = json.load(f)
+    except (OSError, ValueError) as e:
+        logger.debug("Could not read ADC file %s: %s", adc_path, e)
+        return None
 
-    # Fallback to checking ADC JSON file timestamp if available
-    adc_path = get_default_adc_path()
-    if os.path.isfile(adc_path):
-        try:
-            with open(adc_path, "r", encoding="utf-8") as f:
-                adc_data = json.load(f)
-                if "token_expiry" in adc_data:
-                    expiry_dt = datetime.fromisoformat(adc_data["token_expiry"].replace("Z", "+00:00"))
-                    now_dt = datetime.now(timezone.utc)
-                    diff = (expiry_dt - now_dt).total_seconds()
-                    return max(0, int(diff // 60))
-        except Exception:
-            pass
+    return _parse_expiry_to_minutes(adc_data.get("token_expiry", ""))
 
-    return None
+
+def renew_credentials(
+    threshold_minutes: int = DEFAULT_AUTO_RENEW_THRESHOLD_MINUTES,
+) -> Tuple[bool, Optional[int]]:
+    """
+    Forces a non-interactive refresh of both the user credential and ADC.
+
+    Returns (renewed, minutes_remaining_after). This only works while the
+    underlying refresh token and session are still alive; once the Workspace
+    session length is exceeded, nothing short of an interactive login helps.
+    """
+    minutes_before = get_credential_expiry_minutes()
+
+    # config-helper with --min-expiry performs the refresh for user credentials.
+    minutes_after = get_credential_expiry_minutes(min_expiry_minutes=threshold_minutes)
+
+    # ADC has no config-helper equivalent, but printing the token refreshes it.
+    adc_ok, _ = check_adc_auth()
+
+    renewed = minutes_after is not None and (
+        minutes_before is None or minutes_after > minutes_before
+    )
+    if renewed:
+        logger.info(
+            "Renewed credentials: %sm -> %sm remaining (ADC ok=%s)",
+            minutes_before, minutes_after, adc_ok,
+        )
+    else:
+        logger.info(
+            "Renewal did not extend the token (%sm -> %sm). "
+            "The session itself has probably expired.",
+            minutes_before, minutes_after,
+        )
+    return renewed, minutes_after
 
 
 def get_active_project() -> str:
@@ -157,6 +245,46 @@ def get_active_account() -> str:
     if code == 0 and stdout and stdout != "(unset)":
         return stdout
     return "None (Unset)"
+
+
+def list_accounts() -> List[Tuple[str, bool]]:
+    """
+    Lists credentialed accounts as (email, is_active).
+
+    This is a local credential-store read, not a network call, so it is cheap
+    enough to run on every poll.
+    """
+    code, stdout, _ = run_gcloud_command(["auth", "list", "--format=json"])
+    if code != 0 or not stdout:
+        return []
+
+    try:
+        entries = json.loads(stdout)
+    except ValueError as e:
+        logger.debug("Could not parse gcloud auth list output: %s", e)
+        return []
+
+    if not isinstance(entries, list):
+        return []
+
+    accounts = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        email = (entry.get("account") or "").strip()
+        if not email:
+            continue
+        is_active = str(entry.get("status", "")).strip().upper() == "ACTIVE"
+        accounts.append((email, is_active))
+    return accounts
+
+
+def set_active_account(account: str) -> Tuple[bool, str]:
+    """Sets the active account in gcloud config."""
+    code, stdout, stderr = run_gcloud_command(["config", "set", "account", account])
+    if code == 0:
+        return True, f"Switched active account to {account}"
+    return False, stderr or stdout or f"Failed to set account {account}"
 
 
 def list_recent_projects(limit: int = 5) -> List[Tuple[str, str]]:
@@ -258,6 +386,7 @@ def run_agent_health_doctor(status: GSpotStatus) -> Dict[str, str]:
     adc_exists = os.path.isfile(adc_path)
 
     results["gcloud_cli"] = "Installed & In PATH" if status.gcloud_installed else "MISSING / Not Found"
+    results["network"] = "Reachable" if status.network_reachable else "UNREACHABLE (offline)"
     results["active_project"] = status.active_project
     results["active_account"] = status.active_account
     results["user_auth"] = "Valid Token Active" if status.user_auth_valid else "Expired / Inactive"
@@ -272,8 +401,21 @@ def run_agent_health_doctor(status: GSpotStatus) -> Dict[str, str]:
     return results
 
 
-def generate_agent_env_export(project_id: str, adc_path: Optional[str] = None) -> str:
-    """Generates standard shell export lines for AI coding agents."""
+def generate_agent_env_export(
+    project_id: str,
+    adc_path: Optional[str] = None,
+    location: str = DEFAULT_VERTEX_LOCATION,
+) -> str:
+    """
+    Generates shell export lines for AI coding agents.
+
+    The Gen AI SDK routes to Vertex rather than the Gemini Developer API on a
+    boolean env var plus project and location. That var was renamed from
+    GOOGLE_GENAI_USE_VERTEXAI to GOOGLE_GENAI_USE_ENTERPRISE; both are still
+    read by the current SDK, and it only warns when they disagree, so emitting
+    both at the same value keeps older and newer toolchains working. Accepted
+    true values are "true" and "1".
+    """
     resolved_adc = adc_path or get_effective_adc_path()
     resolved_proj = project_id if (project_id and not project_id.startswith("None")) else ""
     return (
@@ -281,6 +423,9 @@ def generate_agent_env_export(project_id: str, adc_path: Optional[str] = None) -
         f'export CLOUDSDK_CORE_PROJECT="{resolved_proj}"\n'
         f'export GOOGLE_APPLICATION_CREDENTIALS="{resolved_adc}"\n'
         f'export VERTEX_AI_PROJECT="{resolved_proj}"\n'
+        f'export GOOGLE_CLOUD_LOCATION="{location}"\n'
+        f'export GOOGLE_GENAI_USE_VERTEXAI="true"\n'
+        f'export GOOGLE_GENAI_USE_ENTERPRISE="true"\n'
     )
 
 
@@ -293,7 +438,7 @@ def get_billing_snapshot(project_id: str) -> str:
         return "No Project Selected"
 
     code, stdout, stderr = run_gcloud_command([
-        "beta", "billing", "projects", "describe", project_id,
+        "billing", "projects", "describe", project_id,
         "--format=json"
     ])
 
@@ -320,8 +465,89 @@ def get_billing_snapshot(project_id: str) -> str:
     return "Status Unavailable"
 
 
-def fetch_full_status() -> GSpotStatus:
-    """Performs a full health check across gcloud installation, auth, project, and billing."""
+# --- Slow-call cache -------------------------------------------------------
+#
+# Auth checks are cheap and must run every poll. Listing projects and reading
+# billing are network round-trips that get slow on accounts with many projects,
+# and they describe things that essentially never change between polls, so they
+# are refreshed every Nth poll instead of every one. Switching project or
+# account changes what they mean, so the cache is keyed on both.
+
+_slow_cache_lock = threading.Lock()
+_slow_cache: Dict[str, object] = {}
+_slow_cache_key: Optional[Tuple[str, str]] = None
+_slow_cache_polls = 0
+
+
+def invalidate_slow_cache() -> None:
+    """Drops the cached slow values so the next status fetch re-reads them."""
+    global _slow_cache, _slow_cache_key, _slow_cache_polls
+    with _slow_cache_lock:
+        _slow_cache = {}
+        _slow_cache_key = None
+        _slow_cache_polls = 0
+
+
+def _fetch_slow_values(
+    project: str,
+    account: str,
+    authed: bool,
+    force: bool = False,
+) -> Tuple[List[Tuple[str, str]], List[Tuple[str, bool]], str]:
+    """
+    Returns (recent_projects, configurations, billing), from cache when fresh.
+
+    Refreshes when forced, when the cache is empty, when the project/account
+    changed, or every SLOW_CALL_REFRESH_EVERY_N_POLLS polls.
+    """
+    global _slow_cache, _slow_cache_key, _slow_cache_polls
+
+    key = (project, account)
+
+    with _slow_cache_lock:
+        stale = (
+            force
+            or not _slow_cache
+            or _slow_cache_key != key
+            or _slow_cache_polls >= SLOW_CALL_REFRESH_EVERY_N_POLLS
+        )
+        if not stale:
+            _slow_cache_polls += 1
+            logger.debug(
+                "Using cached slow values (poll %d/%d)",
+                _slow_cache_polls, SLOW_CALL_REFRESH_EVERY_N_POLLS,
+            )
+            return (
+                _slow_cache["recent_projects"],
+                _slow_cache["configurations"],
+                _slow_cache["billing"],
+            )
+
+    # Run the slow calls outside the lock so a concurrent poll is never blocked
+    # behind a network round-trip.
+    recent = list_recent_projects(limit=5) if authed else []
+    configs = list_configurations() if authed else [("default", True)]
+    billing = get_billing_snapshot(project) if authed else "Auth required"
+
+    with _slow_cache_lock:
+        _slow_cache = {
+            "recent_projects": recent,
+            "configurations": configs,
+            "billing": billing,
+        }
+        _slow_cache_key = key
+        _slow_cache_polls = 1
+
+    return recent, configs, billing
+
+
+def fetch_full_status(force_slow_refresh: bool = False) -> GSpotStatus:
+    """
+    Performs a full health check across gcloud installation, auth, project, and billing.
+
+    Auth and expiry are re-read every call; the slower project/config/billing
+    lookups come from a short-lived cache unless force_slow_refresh is set.
+    """
     binary = find_gcloud_binary()
     if not binary:
         return GSpotStatus(
@@ -339,26 +565,31 @@ def fetch_full_status() -> GSpotStatus:
             gcloud_installed=False,
         )
 
-    user_auth, user_token = check_user_auth()
-    adc_auth, adc_token = check_adc_auth()
+    user_auth, _user_token = check_user_auth()
+    adc_auth, _adc_token = check_adc_auth()
     project = get_active_project()
     account = get_active_account()
-    expiry_minutes = get_token_expiry_minutes(user_token or adc_token)
-    billing = get_billing_snapshot(project) if (user_auth or adc_auth) else "Auth required"
-    recent = list_recent_projects(limit=5) if (user_auth or adc_auth) else []
-    configs = list_configurations() if (user_auth or adc_auth) else [("default", True)]
+    expiry_minutes = get_credential_expiry_minutes() if (user_auth or adc_auth) else None
+    recent, configs, billing = _fetch_slow_values(
+        project, account, authed=(user_auth or adc_auth), force=force_slow_refresh
+    )
+    accounts = list_accounts()
 
     adc_path = get_effective_adc_path()
     adc_exists = os.path.isfile(adc_path)
     conflicts = check_conflicting_env_vars()
 
-    # Traffic light evaluation
+    # Traffic light evaluation. Everything failing can mean expired credentials
+    # or simply no network, and showing red on a plane trains you to ignore red,
+    # so the total-failure case is checked against actual reachability.
+    network_reachable = True
     if user_auth and adc_auth:
         state = AuthState.GREEN
     elif user_auth or adc_auth:
         state = AuthState.YELLOW
     else:
-        state = AuthState.RED
+        network_reachable = is_network_reachable()
+        state = AuthState.RED if network_reachable else AuthState.OFFLINE
 
     return GSpotStatus(
         state=state,
@@ -370,10 +601,21 @@ def fetch_full_status() -> GSpotStatus:
         billing_info=billing,
         recent_projects=recent,
         configurations=configs,
+        accounts=accounts,
         adc_file_path=adc_path,
         adc_file_exists=adc_exists,
         conflicting_env_vars=conflicts,
         last_checked=datetime.now(),
-        error_message=None if state != AuthState.RED else "GCP Tokens are expired or missing",
+        error_message=_error_message_for(state),
         gcloud_installed=True,
+        network_reachable=network_reachable,
     )
+
+
+def _error_message_for(state: AuthState) -> Optional[str]:
+    """Maps a resolved state to a human-readable explanation, if one is warranted."""
+    if state == AuthState.RED:
+        return "GCP tokens are expired or missing"
+    if state == AuthState.OFFLINE:
+        return "No network connection - credential status is unknown"
+    return None

@@ -1,49 +1,146 @@
 """Main System Tray Application for G-Spot using Pystray."""
 
+import io
 import logging
+import sys
 import threading
 import time
 import webbrowser
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Tuple
 
 import pystray
 from pystray import Menu, MenuItem
 
 from gspot.clipboard import copy_to_clipboard
+
+logger = logging.getLogger(__name__)
+
+
+def _patch_pystray_retina() -> None:
+    """Patches pystray on macOS to preserve full high-DPI Retina resolution."""
+    if sys.platform != "darwin":
+        return
+    try:
+        import pystray._darwin
+        import AppKit
+        import Foundation
+
+        def _assert_image_retina(self):
+            thickness = self._status_bar.thickness()
+            if self._icon_image is not None and getattr(self, "_icon_valid", False):
+                return
+
+            # Retain high-resolution source image (e.g. 64x64) without downscaling to 22px
+            source = self._icon
+            b = io.BytesIO()
+            source.save(b, "PNG")
+            raw_bytes = b.getvalue()
+            data = Foundation.NSData.alloc().initWithBytes_length_(raw_bytes, len(raw_bytes))
+
+            nsimage = AppKit.NSImage.alloc().initWithData_(data)
+            if nsimage:
+                # Setting logical point size enables full Retina pixel density rendering
+                nsimage.setSize_(AppKit.NSMakeSize(thickness, thickness))
+                self._icon_image = nsimage
+                button = self._status_item.button()
+                if button:
+                    button.setImage_(self._icon_image)
+            self._icon_valid = True
+
+        pystray._darwin.Icon._assert_image = _assert_image_retina
+        logger.debug("Successfully applied macOS Retina high-DPI patch to pystray.")
+    except Exception as e:
+        logger.debug("macOS Retina patch not applied: %s", e)
+
+
+_patch_pystray_retina()
 from gspot.config import (
+    ACCESS_CONTEXT_MANAGER_SESSION_URL,
     AuthState,
-    DEFAULT_CHECK_INTERVAL_SECONDS,
+    DEFAULT_QUICK_LINKS,
     GCP_BILLING_URL,
     GCP_CONSOLE_URL,
+    GCP_QUICK_LINKS,
     GSpotStatus,
+    SESSION_REAUTH_DOCS_URL,
+    WAKE_DETECT_SLICE_SECONDS,
+    WAKE_JUMP_TOLERANCE_SECONDS,
+    WORKSPACE_SESSION_CONTROL_URL,
 )
 from gspot.gcloud import (
     activate_configuration,
     fetch_full_status,
     generate_agent_env_export,
+    renew_credentials,
     run_agent_health_doctor,
+    set_active_account,
     set_active_project,
 )
 from gspot.icons import create_tray_icon
 from gspot.notifications import NotificationManager
+from gspot.settings import Settings, get_config_path
 from gspot.terminal import launch_auth_terminal
 
 logger = logging.getLogger(__name__)
 
 
+def _enable_left_click_menu_on_windows():
+    """Patches pystray win32 backend so that left-click also opens the tray menu."""
+    if sys.platform == "win32":
+        try:
+            import pystray._win32 as pw
+
+            def _custom_on_notify(self, wparam, lparam):
+                if self._menu_handle and lparam in (pw.win32.WM_LBUTTONUP, pw.win32.WM_RBUTTONUP):
+                    pw.win32.SetForegroundWindow(self._hwnd)
+                    point = pw.wintypes.POINT()
+                    pw.win32.GetCursorPos(pw.ctypes.byref(point))
+                    hmenu, descriptors = self._menu_handle
+                    index = pw.win32.TrackPopupMenuEx(
+                        hmenu,
+                        pw.win32.TPM_RIGHTALIGN | pw.win32.TPM_BOTTOMALIGN | pw.win32.TPM_RETURNCMD,
+                        point.x,
+                        point.y,
+                        self._menu_hwnd,
+                        None,
+                    )
+                    if index > 0:
+                        descriptors[index - 1](self)
+                elif lparam == pw.win32.WM_LBUTTONUP:
+                    self()
+
+            pw.Icon._on_notify = _custom_on_notify
+        except Exception as e:
+            logger.debug("Could not patch pystray left-click menu: %s", str(e))
+
+
 class GSpotApp:
     """Orchestrates background polling, system tray icon, and user actions."""
 
-    def __init__(self, check_interval: int = DEFAULT_CHECK_INTERVAL_SECONDS):
-        self.check_interval = check_interval
+    def __init__(self, check_interval: Optional[int] = None):
+        self.settings = Settings.load()
+        # An explicit --interval overrides the saved preference for this run.
+        if check_interval is not None:
+            self.settings.check_interval_seconds = check_interval
+            self.settings.normalize()
+        self.check_interval = self.settings.check_interval_seconds
+        logger.debug("Preferences loaded from %s", get_config_path())
+
         self.status = GSpotStatus()
         self.previous_state: Optional[AuthState] = None
         self.notifier = NotificationManager()
+        self.notifier.popup_enabled = self.settings.popup_alerts_enabled
         self._stop_event = threading.Event()
         self._refresh_event = threading.Event()
         self._is_checking = False
         self._lock = threading.Lock()
+
+        # Baseline for the rebuild guard in _update_ui.
+        self._last_menu_signature = self._menu_signature()
+
+        # Enable left-click opening the menu on Windows
+        _enable_left_click_menu_on_windows()
 
         # Initialize pystray Icon with initial searching icon
         initial_icon = create_tray_icon(AuthState.SEARCHING)
@@ -53,6 +150,8 @@ class GSpotApp:
             title=self.status.tooltip,
             menu=self._build_menu(),
         )
+        if hasattr(self.icon, "notify"):
+            self.notifier.set_notify_handler(lambda t, m: self.icon.notify(m, t))
 
     def _build_menu(self) -> Menu:
         """Builds a dynamic pystray Menu reflecting the current status."""
@@ -115,6 +214,11 @@ class GSpotApp:
             MenuItem("Open GCP Console", self._on_open_console)
         )
 
+        # 6b. Core Action: GCP Quick Links (Customizable Hub)
+        items.append(
+            MenuItem("GCP Quick Links", Menu(*self._build_quick_links_items()))
+        )
+
         items.append(Menu.SEPARATOR)
 
         # 7. Non-Essential / Advanced Submenu: "Developer & Agent Tools"
@@ -152,25 +256,52 @@ class GSpotApp:
             MenuItem("Switch SDK Profile / Config", Menu(*config_sub_items))
         )
 
-        # 7d. Billing Snapshot
+        # 7d. Switch Account Submenu
+        account_sub_items = []
+        if self.status.accounts:
+            for email, is_act in self.status.accounts:
+                prefix = "[x] " if is_act else "    "
+                acct_label = f"{prefix}{email}"
+
+                def make_account_action(addr: str):
+                    return lambda icon, item: self._on_switch_account(addr)
+
+                account_sub_items.append(
+                    MenuItem(acct_label, make_account_action(email))
+                )
+        else:
+            account_sub_items.append(
+                MenuItem("No credentialed accounts found", action=None, enabled=False)
+            )
+
+        dev_tools_items.append(
+            MenuItem("Switch Account", Menu(*account_sub_items))
+        )
+
+        # 7e. Billing Snapshot
         billing_text = f"Billing: {self.status.billing_info}"
         dev_tools_items.append(
             MenuItem(billing_text, self._on_open_billing)
         )
 
-        # 7e. Auto-Renew Toggle
-        auto_renew_label = "Auto-Renew Tokens: [ON]" if self.status.auto_renew_enabled else "Auto-Renew Tokens: [OFF]"
+        # 7f. Session Policy Submenu
+        dev_tools_items.append(
+            MenuItem("Session Policy", Menu(*self._build_session_policy_items()))
+        )
+
+        # 7g. Auto-Renew Toggle
+        auto_renew_label = "Auto-Renew Tokens: [ON]" if self.settings.auto_renew_enabled else "Auto-Renew Tokens: [OFF]"
         dev_tools_items.append(
             MenuItem(auto_renew_label, self._on_toggle_auto_renew)
         )
 
-        # 7f. Popup Alerts on Auth Loss Toggle
-        popup_label = "Popup on Auth Loss: [ON]" if self.status.popup_alerts_enabled else "Popup on Auth Loss: [OFF]"
+        # 7h. Popup Alerts on Auth Loss Toggle
+        popup_label = "Popup on Auth Loss: [ON]" if self.settings.popup_alerts_enabled else "Popup on Auth Loss: [OFF]"
         dev_tools_items.append(
             MenuItem(popup_label, self._on_toggle_popup_alerts)
         )
 
-        # 7g. Test Popup Alert Action
+        # 7i. Test Popup Alert Action
         dev_tools_items.append(
             MenuItem("Test Auth Loss Popup Now", self._on_test_popup)
         )
@@ -189,32 +320,190 @@ class GSpotApp:
 
         # 9. Quit
         items.append(
-            MenuItem("Quit G-Spot", self._on_quit)
+            MenuItem("Quit GSPOT", self._on_quit)
         )
 
         return Menu(*items)
+
+    def _build_quick_links_items(self) -> list:
+        """Constructs items for the GCP Quick Links submenu."""
+        items = []
+        project_id = ""
+        if (
+            self.status.active_project
+            and not self.status.active_project.startswith("Searching")
+            and self.status.active_project != "N/A"
+        ):
+            project_id = self.status.active_project
+
+        # 1. Pinned Favorites
+        active_keys = [k for k in self.settings.quick_links if k in GCP_QUICK_LINKS]
+        if active_keys:
+            for key in active_keys:
+                title, url_template = GCP_QUICK_LINKS[key]
+                target_url = (
+                    url_template.format(project_id=project_id)
+                    if project_id
+                    else url_template.split("?")[0]
+                )
+
+                def make_open_action(url: str):
+                    return lambda icon, item: webbrowser.open(url)
+
+                items.append(
+                    MenuItem(f"↗ {title}", make_open_action(target_url))
+                )
+        else:
+            items.append(
+                MenuItem("No quick links selected", action=None, enabled=False)
+            )
+
+        items.append(Menu.SEPARATOR)
+
+        # 2. Customize Quick Links Submenu
+        customize_items = []
+        for key, (title, _) in GCP_QUICK_LINKS.items():
+            is_enabled = key in self.settings.quick_links
+            prefix = "[x] " if is_enabled else "    "
+            label = f"{prefix}{title}"
+
+            def make_toggle_action(k: str):
+                return lambda icon, item: self._on_toggle_quick_link(k)
+
+            customize_items.append(
+                MenuItem(label, make_toggle_action(key))
+            )
+
+        customize_items.append(Menu.SEPARATOR)
+        customize_items.append(
+            MenuItem("Reset to Defaults", self._on_reset_quick_links)
+        )
+
+        items.append(
+            MenuItem("⚙ Customize Quick Links", Menu(*customize_items))
+        )
+
+        return items
+
+    def _on_toggle_quick_link(self, key: str) -> None:
+        """Toggles a quick link on or off and persists preference."""
+        if key in self.settings.quick_links:
+            self.settings.quick_links.remove(key)
+        else:
+            self.settings.quick_links.append(key)
+        self.settings.save()
+        self._update_ui()
+
+    def _on_reset_quick_links(self, icon=None, item=None) -> None:
+        """Resets quick links to default favorites."""
+        self.settings.quick_links = list(DEFAULT_QUICK_LINKS)
+        self.settings.save()
+        self._update_ui()
+
+    def _build_session_policy_items(self):
+        """
+        Builds the Session Policy submenu.
+
+        Token lifetime is not a local setting. Session length for Google Cloud -
+        which covers the gcloud CLI and ADC, not just the web console - is a
+        Google Workspace admin policy, configurable between 1 and 24 hours by
+        someone with the Security Settings privilege. G-Spot can't change it, so
+        it points you at the page that can, and explains itself when it can't.
+        """
+        items = []
+        domain = self.status.account_domain
+
+        if self.status.is_personal_account:
+            items.append(
+                MenuItem(
+                    "Personal account - no session policy",
+                    action=None,
+                    enabled=False,
+                )
+            )
+        elif domain is None:
+            items.append(
+                MenuItem("Sign in to check session policy", action=None, enabled=False)
+            )
+        else:
+            items.append(
+                MenuItem(
+                    f"Open Session Length Settings ({domain})",
+                    self._on_open_session_settings,
+                )
+            )
+            items.append(
+                MenuItem(
+                    "Open Cloud Org Session Controls",
+                    self._on_open_org_session_controls,
+                )
+            )
+            items.append(
+                MenuItem("(both require admin privileges)", action=None, enabled=False)
+            )
+
+        items.append(Menu.SEPARATOR)
+        items.append(
+            MenuItem("Why do my credentials expire?", self._on_open_session_docs)
+        )
+        return items
+
+    def _menu_signature(self) -> tuple:
+        """
+        Everything the menu actually displays, as a comparable tuple.
+
+        Reassigning icon.menu rebuilds every closure, and on macOS that can
+        dismiss a menu the user currently has open, so the menu is only rebuilt
+        when one of these values has really changed.
+        """
+        s = self.status
+        return (
+            s.active_project,
+            s.auth_label,
+            s.active_account,
+            s.expiry_label,
+            s.user_auth_valid,
+            s.adc_auth_valid,
+            s.billing_info,
+            tuple(s.recent_projects),
+            tuple(s.configurations),
+            tuple(s.accounts),
+            s.account_domain,
+            s.is_personal_account,
+            self.settings.auto_renew_enabled,
+            self.settings.popup_alerts_enabled,
+            tuple(self.settings.quick_links),
+            self._is_checking,
+        )
 
     def _update_ui(self) -> None:
         """Updates the system tray icon, tooltip, and menu in a thread-safe way."""
         try:
             self.icon.icon = create_tray_icon(self.status.state)
             self.icon.title = self.status.tooltip
-            self.icon.menu = self._build_menu()
+
+            signature = self._menu_signature()
+            if signature != self._last_menu_signature:
+                self.icon.menu = self._build_menu()
+                self._last_menu_signature = signature
         except Exception as e:
             logger.warning("Error updating tray UI: %s", str(e))
 
-    def _run_check(self) -> None:
-        """Executes full status check and notifies on degradation."""
+    def _run_check(self, force_slow_refresh: bool = False) -> None:
+        """
+        Executes full status check and notifies on degradation.
+
+        force_slow_refresh bypasses the project/config/billing cache; it is set
+        for user-triggered refreshes, where waiting up to half an hour for a
+        just-switched project to show up would be wrong.
+        """
         with self._lock:
             self._is_checking = True
             self._update_ui()
 
         try:
-            new_status = fetch_full_status()
-            new_status.auto_renew_enabled = self.status.auto_renew_enabled
-            new_status.popup_alerts_enabled = self.status.popup_alerts_enabled
-
-            self.notifier.popup_enabled = self.status.popup_alerts_enabled
+            new_status = fetch_full_status(force_slow_refresh=force_slow_refresh)
+            self.notifier.popup_enabled = self.settings.popup_alerts_enabled
             self.notifier.handle_state_transition(
                 new_status.state,
                 self.previous_state,
@@ -227,18 +516,7 @@ class GSpotApp:
                 self._is_checking = False
                 self._update_ui()
 
-            # Auto-renew logic: if enabled and token expiring in <= 10 mins, silently trigger refresh
-            if (
-                self.status.auto_renew_enabled
-                and self.status.token_expiry_minutes is not None
-                and self.status.token_expiry_minutes <= 10
-                and self.status.state == AuthState.GREEN
-            ):
-                logger.info("Token expiring soon (~%dm). Triggering proactive renewal...", self.status.token_expiry_minutes)
-                self.notifier.send_notification(
-                    "G-Spot: Token Expiring Soon",
-                    f"GCP token has ~{self.status.token_expiry_minutes}m remaining. Auto-renewal active."
-                )
+            self._maybe_auto_renew()
 
         except Exception as e:
             logger.error("Error during background health check: %s", str(e))
@@ -248,20 +526,93 @@ class GSpotApp:
                 self.status.error_message = str(e)
                 self._update_ui()
 
+    def _maybe_auto_renew(self) -> None:
+        """
+        Refreshes credentials when the token is close to expiring.
+
+        This performs an actual non-interactive refresh rather than announcing
+        one. If the refresh doesn't extend the token, the underlying session has
+        expired and only an interactive login will help - so say that plainly
+        instead of reporting success.
+        """
+        threshold = self.settings.auto_renew_threshold_minutes
+        remaining = self.status.token_expiry_minutes
+
+        if not self.settings.auto_renew_enabled:
+            return
+        if remaining is None or remaining > threshold:
+            return
+        if self.status.state not in (AuthState.GREEN, AuthState.YELLOW):
+            return
+
+        logger.info("Token expiring soon (~%dm). Attempting renewal...", remaining)
+        renewed, minutes_after = renew_credentials(threshold_minutes=threshold)
+
+        if renewed:
+            self.notifier.send_notification(
+                "G-Spot: Token Renewed",
+                f"Credentials refreshed automatically (~{minutes_after}m remaining).",
+            )
+            with self._lock:
+                self.status.token_expiry_minutes = minutes_after
+                self._update_ui()
+        else:
+            self.notifier.send_notification(
+                "G-Spot: Renewal Failed",
+                "Your session has likely expired. Use Connect All to sign in again.",
+            )
+
+    def _wait_for_next_poll(self) -> Tuple[bool, bool]:
+        """
+        Waits until the next poll is due. Returns (signaled, woke_from_suspend).
+
+        The wait is sliced rather than one long timeout because a laptop that
+        sleeps mid-wait resumes with the monotonic timer still counting down,
+        so a single wait would keep showing hours-old state for the remainder
+        of the interval. Comparing wall clock against each slice spots the jump
+        within one slice of waking.
+        """
+        deadline = time.monotonic() + self.check_interval
+
+        while not self._stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False, False
+
+            slice_seconds = min(WAKE_DETECT_SLICE_SECONDS, remaining)
+            before = time.time()
+            signaled = self._refresh_event.wait(timeout=slice_seconds)
+
+            if signaled or self._stop_event.is_set():
+                return signaled, False
+
+            drift = (time.time() - before) - slice_seconds
+            if drift > WAKE_JUMP_TOLERANCE_SECONDS:
+                logger.info(
+                    "Wall clock jumped ~%ds during a %ds wait; treating as "
+                    "resume from suspend and re-checking now.",
+                    int(drift), int(slice_seconds),
+                )
+                return False, True
+
+        return False, False
+
     def _worker_loop(self) -> None:
         """Background daemon polling loop."""
         # Initial check immediately on startup
-        self._run_check()
+        self._run_check(force_slow_refresh=True)
 
         while not self._stop_event.is_set():
-            signaled = self._refresh_event.wait(timeout=self.check_interval)
+            signaled, woke = self._wait_for_next_poll()
             if self._stop_event.is_set():
                 break
 
             if signaled:
                 self._refresh_event.clear()
 
-            self._run_check()
+            # A user-triggered refresh should not serve cached project/billing,
+            # and neither should the first check after a resume.
+            self._run_check(force_slow_refresh=signaled or woke)
 
     def _on_connect_all(self, icon, item) -> None:
         """Spawns terminal for interactive auth login, then refreshes."""
@@ -300,6 +651,20 @@ class GSpotApp:
 
         threading.Thread(target=task, daemon=True).start()
 
+    def _on_switch_account(self, account: str) -> None:
+        """Switches the active gcloud account asynchronously."""
+        def task():
+            success, msg = set_active_account(account)
+            logger.info("Set account: %s (Success=%s)", msg, success)
+            if success:
+                self.notifier.send_notification(
+                    "G-Spot: Account Switched",
+                    f"Active account set to: {account}"
+                )
+            self.trigger_refresh()
+
+        threading.Thread(target=task, daemon=True).start()
+
     def _on_copy_agent_env(self, icon, item) -> None:
         """Generates and copies shell export environment variables to clipboard."""
         env_text = generate_agent_env_export(self.status.active_project, self.status.adc_file_path)
@@ -316,34 +681,58 @@ class GSpotApp:
             )
 
     def _on_run_health_doctor(self, icon, item) -> None:
-        """Runs comprehensive ADC diagnostic check and displays results."""
+        """
+        Runs the ADC diagnostic and puts the full report on the clipboard.
+
+        The report has nine fields; a desktop notification truncates and then
+        auto-dismisses it, which made the most useful output in the app the
+        hardest to actually read. The toast now confirms, the clipboard carries.
+        """
         doctor_res = run_agent_health_doctor(self.status)
-        summary = (
-            f"Project: {doctor_res['active_project']}\n"
-            f"Account: {doctor_res['active_account']}\n"
-            f"ADC: {doctor_res['adc_auth']} ({doctor_res['token_expiry']})\n"
-            f"Env: {doctor_res['env_conflicts']}"
-        )
-        self.notifier.send_notification("G-Spot: Agent Health Doctor", summary, timeout=12)
+
+        label_width = max(len(k) for k in doctor_res)
+        lines = [f"G-Spot Agent Health Doctor - {datetime.now():%Y-%m-%d %H:%M:%S}", ""]
+        lines += [
+            f"{key.replace('_', ' ').title():<{label_width + 2}} {value}"
+            for key, value in doctor_res.items()
+        ]
+        report = "\n".join(lines)
+        logger.info("Health doctor report:\n%s", report)
+
+        if copy_to_clipboard(report):
+            message = (
+                f"ADC: {doctor_res['adc_auth']} ({doctor_res['token_expiry']})\n"
+                "Full report copied to clipboard."
+            )
+        else:
+            message = (
+                f"ADC: {doctor_res['adc_auth']} ({doctor_res['token_expiry']})\n"
+                f"Env: {doctor_res['env_conflicts']}"
+            )
+        self.notifier.send_notification("G-Spot: Agent Health Doctor", message, timeout=12)
 
     def _on_toggle_auto_renew(self, icon, item) -> None:
-        """Toggles the proactive auto-renew state."""
-        self.status.auto_renew_enabled = not self.status.auto_renew_enabled
-        status_str = "Enabled" if self.status.auto_renew_enabled else "Disabled"
+        """Toggles proactive auto-renew and persists the choice."""
+        self.settings.auto_renew_enabled = not self.settings.auto_renew_enabled
+        saved = self.settings.save()
+        status_str = "Enabled" if self.settings.auto_renew_enabled else "Disabled"
+        suffix = "" if saved else " (could not save preference)"
         self.notifier.send_notification(
             "G-Spot: Auto-Renew Updated",
-            f"Proactive token auto-renew is now {status_str}."
+            f"Proactive token auto-renew is now {status_str}.{suffix}"
         )
         self._update_ui()
 
     def _on_toggle_popup_alerts(self, icon, item) -> None:
-        """Toggles modal popup dialog alerts on auth loss."""
-        self.status.popup_alerts_enabled = not self.status.popup_alerts_enabled
-        self.notifier.popup_enabled = self.status.popup_alerts_enabled
-        status_str = "Enabled" if self.status.popup_alerts_enabled else "Disabled"
+        """Toggles modal popup alerts on auth loss and persists the choice."""
+        self.settings.popup_alerts_enabled = not self.settings.popup_alerts_enabled
+        self.notifier.popup_enabled = self.settings.popup_alerts_enabled
+        saved = self.settings.save()
+        status_str = "Enabled" if self.settings.popup_alerts_enabled else "Disabled"
+        suffix = "" if saved else " (could not save preference)"
         self.notifier.send_notification(
             "G-Spot: Popup Alerts Updated",
-            f"Interactive popup alerts on auth loss are now {status_str}."
+            f"Interactive popup alerts on auth loss are now {status_str}.{suffix}"
         )
         self._update_ui()
 
@@ -383,6 +772,18 @@ class GSpotApp:
         else:
             url = GCP_BILLING_URL.format(project_id=pid)
         webbrowser.open(url)
+
+    def _on_open_session_settings(self, icon, item) -> None:
+        """Opens the Workspace admin page that controls Google Cloud session length."""
+        webbrowser.open(WORKSPACE_SESSION_CONTROL_URL)
+
+    def _on_open_org_session_controls(self, icon, item) -> None:
+        """Opens Access Context Manager, the Cloud-org-scoped equivalent."""
+        webbrowser.open(ACCESS_CONTEXT_MANAGER_SESSION_URL)
+
+    def _on_open_session_docs(self, icon, item) -> None:
+        """Opens Google's explanation of why gcloud and ADC credentials expire."""
+        webbrowser.open(SESSION_REAUTH_DOCS_URL)
 
     def _on_refresh_clicked(self, icon, item) -> None:
         """Triggers an immediate background health check."""

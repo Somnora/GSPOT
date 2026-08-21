@@ -1,3 +1,4 @@
+import json
 import threading
 import unittest
 from unittest.mock import MagicMock, patch
@@ -10,13 +11,14 @@ from gspot.gcloud import (
     check_user_auth,
     fetch_full_status,
     generate_agent_env_export,
+    list_accounts,
     get_active_account,
     get_active_project,
     get_billing_snapshot,
-    get_token_expiry_minutes,
     list_configurations,
     list_recent_projects,
     run_agent_health_doctor,
+    set_active_account,
     set_active_project,
 )
 from gspot.icons import create_tray_icon
@@ -137,15 +139,45 @@ class TestGCloudOperations(unittest.TestCase):
 
     @patch("gspot.gcloud.run_gcloud_command")
     def test_billing_snapshot_permission_denied(self, mock_cmd):
-        mock_cmd.return_value = (1, "", "ERROR: (gcloud.beta.billing.projects.describe) PERMISSION_DENIED: The caller does not have permission")
+        mock_cmd.return_value = (1, "", "ERROR: (gcloud.billing.projects.describe) PERMISSION_DENIED: The caller does not have permission")
         billing_info = get_billing_snapshot("my-proj")
         self.assertEqual(billing_info, "Access Restricted (No IAM)")
 
     def test_generate_agent_env_export(self):
         export_str = generate_agent_env_export("ai-agent-proj", "/tmp/adc.json")
         self.assertIn('export GOOGLE_CLOUD_PROJECT="ai-agent-proj"', export_str)
+        self.assertIn('export CLOUDSDK_CORE_PROJECT="ai-agent-proj"', export_str)
         self.assertIn('export GOOGLE_APPLICATION_CREDENTIALS="/tmp/adc.json"', export_str)
         self.assertIn('export VERTEX_AI_PROJECT="ai-agent-proj"', export_str)
+
+    def test_env_export_includes_vertex_routing_vars(self):
+        # Without these the Gen AI SDK talks to the Gemini Developer API and
+        # ignores ADC entirely, which is the failure this export exists to stop.
+        export_str = generate_agent_env_export("ai-agent-proj", "/tmp/adc.json")
+        self.assertIn('export GOOGLE_CLOUD_LOCATION="global"', export_str)
+        self.assertIn('export GOOGLE_GENAI_USE_VERTEXAI="true"', export_str)
+        # Renamed var; the SDK reads both and warns only if they disagree.
+        self.assertIn('export GOOGLE_GENAI_USE_ENTERPRISE="true"', export_str)
+
+    def test_env_export_location_is_overridable(self):
+        export_str = generate_agent_env_export(
+            "ai-agent-proj", "/tmp/adc.json", location="us-west1"
+        )
+        self.assertIn('export GOOGLE_CLOUD_LOCATION="us-west1"', export_str)
+        self.assertNotIn('GOOGLE_CLOUD_LOCATION="global"', export_str)
+
+    def test_env_export_boolean_values_are_sdk_accepted(self):
+        # The SDK does `value.lower() in ['true', '1']`; anything else is False.
+        export_str = generate_agent_env_export("p", "/tmp/adc.json")
+        for line in export_str.splitlines():
+            if "GOOGLE_GENAI_USE_" in line:
+                value = line.split("=", 1)[1].strip('"')
+                self.assertIn(value.lower(), ("true", "1"), line)
+
+    def test_env_export_blanks_unset_project(self):
+        export_str = generate_agent_env_export("None (Unset)", "/tmp/adc.json")
+        self.assertIn('export GOOGLE_CLOUD_PROJECT=""', export_str)
+
 
     def test_run_agent_health_doctor(self):
         status = GSpotStatus(
@@ -170,7 +202,9 @@ class TestGCloudOperations(unittest.TestCase):
     @patch("gspot.gcloud.get_billing_snapshot")
     @patch("gspot.gcloud.list_recent_projects")
     @patch("gspot.gcloud.list_configurations")
-    def test_fetch_full_status_green(self, mock_cfg, mock_rec, mock_bill, mock_acc, mock_proj, mock_adc, mock_user, mock_bin):
+    @patch("gspot.gcloud.get_credential_expiry_minutes")
+    def test_fetch_full_status_green(self, mock_expiry, mock_cfg, mock_rec, mock_bill, mock_acc, mock_proj, mock_adc, mock_user, mock_bin):
+        mock_expiry.return_value = 47
         mock_bin.return_value = "/usr/local/bin/gcloud"
         mock_user.return_value = (True, "fake-user-token")
         mock_adc.return_value = (True, "fake-adc-token")
@@ -186,6 +220,66 @@ class TestGCloudOperations(unittest.TestCase):
         self.assertTrue(status.adc_auth_valid)
         self.assertEqual(status.active_project, "ai-project")
         self.assertEqual(status.active_account, "dev@example.com")
+        self.assertEqual(status.token_expiry_minutes, 47)
+
+
+class TestAccountSwitching(unittest.TestCase):
+    """list_accounts / set_active_account back the Switch Account submenu."""
+
+    @patch("gspot.gcloud.run_gcloud_command")
+    def test_list_accounts_marks_the_active_one(self, mock_run):
+        mock_run.return_value = (0, json.dumps([
+            {"account": "work@corp.com", "status": "ACTIVE"},
+            {"account": "personal@gmail.com", "status": ""},
+        ]), "")
+        self.assertEqual(
+            list_accounts(),
+            [("work@corp.com", True), ("personal@gmail.com", False)],
+        )
+
+    @patch("gspot.gcloud.run_gcloud_command")
+    def test_list_accounts_status_match_is_case_insensitive(self, mock_run):
+        mock_run.return_value = (0, json.dumps(
+            [{"account": "a@b.com", "status": "active"}]), "")
+        self.assertEqual(list_accounts(), [("a@b.com", True)])
+
+    @patch("gspot.gcloud.run_gcloud_command")
+    def test_list_accounts_empty_when_none_credentialed(self, mock_run):
+        mock_run.return_value = (0, "[]", "")
+        self.assertEqual(list_accounts(), [])
+
+    @patch("gspot.gcloud.run_gcloud_command")
+    def test_list_accounts_survives_command_failure(self, mock_run):
+        mock_run.return_value = (1, "", "ERROR: not logged in")
+        self.assertEqual(list_accounts(), [])
+
+    @patch("gspot.gcloud.run_gcloud_command")
+    def test_list_accounts_survives_malformed_json(self, mock_run):
+        mock_run.return_value = (0, "not json at all", "")
+        self.assertEqual(list_accounts(), [])
+
+    @patch("gspot.gcloud.run_gcloud_command")
+    def test_list_accounts_skips_junk_entries(self, mock_run):
+        mock_run.return_value = (0, json.dumps(
+            ["a string", {"status": "ACTIVE"}, {"account": "  "},
+             {"account": "ok@x.com", "status": "ACTIVE"}]), "")
+        self.assertEqual(list_accounts(), [("ok@x.com", True)])
+
+    @patch("gspot.gcloud.run_gcloud_command")
+    def test_set_active_account_success(self, mock_run):
+        mock_run.return_value = (0, "", "")
+        ok, msg = set_active_account("work@corp.com")
+        self.assertTrue(ok)
+        self.assertIn("work@corp.com", msg)
+        mock_run.assert_called_once_with(
+            ["config", "set", "account", "work@corp.com"])
+
+    @patch("gspot.gcloud.run_gcloud_command")
+    def test_set_active_account_failure_returns_stderr(self, mock_run):
+        mock_run.return_value = (1, "", "ERROR: no such account")
+        ok, msg = set_active_account("ghost@corp.com")
+        self.assertFalse(ok)
+        self.assertIn("no such account", msg)
 
 
 class TestNotifications(unittest.TestCase):

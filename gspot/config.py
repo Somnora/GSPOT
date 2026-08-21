@@ -11,6 +11,7 @@ class AuthState(Enum):
     GREEN = "green"      # Both User and ADC active
     YELLOW = "yellow"    # Only one set active
     RED = "red"          # Expired / Missing / Error
+    OFFLINE = "offline"  # No network reachable - credential state is unknown, not bad
 
 
 # Traffic Light Colors (RGBA)
@@ -21,10 +22,71 @@ COLOR_BLUE: Tuple[int, int, int, int] = (66, 133, 244, 255)     # #4285F4 - Goog
 COLOR_GRAY: Tuple[int, int, int, int] = (128, 134, 139, 255)   # #80868B - Disabled / Offline
 
 DEFAULT_CHECK_INTERVAL_SECONDS = 300  # 5 minutes
+MIN_CHECK_INTERVAL_SECONDS = 30
+MAX_CHECK_INTERVAL_SECONDS = 3600
 SUBPROCESS_TIMEOUT_SECONDS = 15
+
+# Renew when the access token has fewer than this many minutes left.
+DEFAULT_AUTO_RENEW_THRESHOLD_MINUTES = 10
+
+# Projects/configs/billing are refreshed this many polls apart rather than
+# every poll; at the 5-minute default that is roughly every 30 minutes.
+SLOW_CALL_REFRESH_EVERY_N_POLLS = 6
+
+# Sleep/wake detection: the poll wait is sliced this small so a resume is
+# noticed promptly, and a slice overrunning wall clock by more than the
+# tolerance is read as the machine having been suspended.
+WAKE_DETECT_SLICE_SECONDS = 30
+WAKE_JUMP_TOLERANCE_SECONDS = 60
+
+# Vertex/Gen AI SDK location. The current docs use the global endpoint,
+# which has better availability than a single region.
+DEFAULT_VERTEX_LOCATION = "global"
+
+# Connectivity probe target, used only to tell "offline" apart from "expired".
+CONNECTIVITY_PROBE_HOST = "oauth2.googleapis.com"
+CONNECTIVITY_PROBE_PORT = 443
+CONNECTIVITY_PROBE_TIMEOUT_SECONDS = 3.0
 
 GCP_CONSOLE_URL = "https://console.cloud.google.com/?project={project_id}"
 GCP_BILLING_URL = "https://console.cloud.google.com/billing/linkedaccount?project={project_id}"
+
+# Catalog of customizable GCP Quick Links: id -> (Display Title, URL Template)
+GCP_QUICK_LINKS = {
+    "quotas": ("Quotas & System Limits", "https://console.cloud.google.com/iam-admin/quotas?project={project_id}"),
+    "billing": ("Billing & Budgets", "https://console.cloud.google.com/billing/linkedaccount?project={project_id}"),
+    "vertex_ai": ("Vertex AI Studio", "https://console.cloud.google.com/vertex-ai?project={project_id}"),
+    "cloud_run": ("Cloud Run Services", "https://console.cloud.google.com/run?project={project_id}"),
+    "logs": ("Cloud Logs & Monitoring", "https://console.cloud.google.com/logs/query?project={project_id}"),
+    "apis": ("APIs & Enabled Services", "https://console.cloud.google.com/apis/dashboard?project={project_id}"),
+    "storage": ("Cloud Storage (Buckets)", "https://console.cloud.google.com/storage/browser?project={project_id}"),
+    "iam": ("IAM & Service Accounts", "https://console.cloud.google.com/iam-admin/iam?project={project_id}"),
+    "secrets": ("Secret Manager", "https://console.cloud.google.com/security/secret-manager?project={project_id}"),
+    "bigquery": ("BigQuery Studio", "https://console.cloud.google.com/bigquery?project={project_id}"),
+    "compute": ("Compute Engine (VMs & GPUs)", "https://console.cloud.google.com/compute/instances?project={project_id}"),
+    "cloud_build": ("Cloud Build (CI/CD)", "https://console.cloud.google.com/cloud-build/builds?project={project_id}"),
+}
+
+DEFAULT_QUICK_LINKS: List[str] = [
+    "quotas",
+    "billing",
+    "vertex_ai",
+    "cloud_run",
+    "logs",
+]
+
+# Session length for Google Cloud (console, gcloud CLI and ADC alike) is a
+# Google Workspace admin setting. There is no gcloud flag or local config that
+# changes it, so the most G-Spot can do is take you to the right page.
+WORKSPACE_SESSION_CONTROL_URL = "https://admin.google.com/ac/security/reauth/admin-tools"
+SESSION_REAUTH_DOCS_URL = "https://cloud.google.com/docs/authentication/reauthentication"
+ACCESS_CONTEXT_MANAGER_SESSION_URL = (
+    "https://console.cloud.google.com/security/access-context-manager"
+)
+
+# Accounts on these domains have no Workspace org behind them, so no session
+# length policy exists to configure.
+PERSONAL_ACCOUNT_DOMAINS = frozenset({"gmail.com", "googlemail.com"})
 
 
 @dataclass
@@ -39,14 +101,29 @@ class GSpotStatus:
     billing_info: str = "Checking billing..."
     recent_projects: List[Tuple[str, str]] = field(default_factory=list)      # (project_id, name)
     configurations: List[Tuple[str, bool]] = field(default_factory=list)       # (config_name, is_active)
-    auto_renew_enabled: bool = True
-    popup_alerts_enabled: bool = True
+    accounts: List[Tuple[str, bool]] = field(default_factory=list)             # (email, is_active)
     adc_file_path: Optional[str] = None
     adc_file_exists: bool = False
     conflicting_env_vars: List[str] = field(default_factory=list)
     last_checked: Optional[datetime] = None
     error_message: Optional[str] = None
     gcloud_installed: bool = True
+    network_reachable: bool = True
+
+    @property
+    def account_domain(self) -> Optional[str]:
+        """Returns the domain of the active account, or None if there isn't one."""
+        account = self.active_account or ""
+        if "@" not in account:
+            return None
+        domain = account.rsplit("@", 1)[-1].strip().lower()
+        return domain or None
+
+    @property
+    def is_personal_account(self) -> bool:
+        """True when the active account is a consumer account with no Workspace org."""
+        domain = self.account_domain
+        return domain is not None and domain in PERSONAL_ACCOUNT_DOMAINS
 
     @property
     def tooltip(self) -> str:
@@ -59,6 +136,8 @@ class GSpotStatus:
 
         if self.state == AuthState.SEARCHING:
             return f"G-Spot: Searching...{proj_suffix}"
+        elif self.state == AuthState.OFFLINE:
+            return f"G-Spot: Offline (no network){proj_suffix}"
         elif self.state == AuthState.GREEN:
             return f"G-Spot: Active{proj_suffix}"
         elif self.state == AuthState.YELLOW:
@@ -74,6 +153,8 @@ class GSpotStatus:
             return "Partial Auth"
         elif self.state == AuthState.SEARCHING:
             return "Searching..."
+        elif self.state == AuthState.OFFLINE:
+            return "Offline"
         else:
             return "Expired"
 

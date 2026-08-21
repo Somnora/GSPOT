@@ -35,6 +35,7 @@ env/
 # IDE & Editor files
 .vscode/
 .idea/
+.claude/
 *.swp
 *.swo
 *~
@@ -50,3 +51,9 @@ env/
 
 # Scratch & temporary artifacts
 scratch/
+
+# PyInstaller build artifacts
+*.spec.bak
+*.dmg
+assets/G-Spot.iconset/
+hn_post_gspot.md
