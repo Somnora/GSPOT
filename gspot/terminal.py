@@ -18,6 +18,8 @@ def _applescript_string(value: str) -> str:
 
 def get_auth_command() -> str:
     """Returns the auth command using the resolved gcloud binary path if available."""
+    if AUTH_COMMAND != "gcloud auth login && gcloud auth application-default login":
+        return AUTH_COMMAND
     try:
         from gspot.gcloud import find_gcloud_binary
         binary = find_gcloud_binary()
@@ -26,6 +28,7 @@ def get_auth_command() -> str:
     except Exception:
         pass
     return AUTH_COMMAND
+
 
 
 def launch_auth_terminal() -> bool:

@@ -48,6 +48,7 @@ class Settings:
     """User preferences, persisted to disk as JSON."""
 
     auto_renew_enabled: bool = True
+    notifications_enabled: bool = True
     popup_alerts_enabled: bool = True
     check_interval_seconds: int = DEFAULT_CHECK_INTERVAL_SECONDS
     auto_renew_threshold_minutes: int = DEFAULT_AUTO_RENEW_THRESHOLD_MINUTES
@@ -88,6 +89,7 @@ class Settings:
     def normalize(self) -> None:
         """Coerces values into safe ranges so a hand-edited file can't wedge the app."""
         self.auto_renew_enabled = bool(self.auto_renew_enabled)
+        self.notifications_enabled = bool(self.notifications_enabled)
         self.popup_alerts_enabled = bool(self.popup_alerts_enabled)
 
         try:

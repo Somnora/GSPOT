@@ -55,5 +55,8 @@ scratch/
 # PyInstaller build artifacts
 *.spec.bak
 *.dmg
+!macos/*.dmg
+!G-Spot-*.dmg
 assets/G-Spot.iconset/
 hn_post_gspot.md
+

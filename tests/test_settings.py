@@ -41,15 +41,17 @@ class TestSettingsPersistence(unittest.TestCase):
     def test_defaults_when_no_file(self):
         settings = Settings.load()
         self.assertTrue(settings.auto_renew_enabled)
+        self.assertTrue(settings.notifications_enabled)
         self.assertTrue(settings.popup_alerts_enabled)
         self.assertEqual(settings.check_interval_seconds, DEFAULT_CHECK_INTERVAL_SECONDS)
 
     def test_save_then_load_round_trip(self):
-        original = Settings(auto_renew_enabled=False, popup_alerts_enabled=False)
+        original = Settings(auto_renew_enabled=False, notifications_enabled=False, popup_alerts_enabled=False)
         self.assertTrue(original.save())
 
         reloaded = Settings.load()
         self.assertFalse(reloaded.auto_renew_enabled)
+        self.assertFalse(reloaded.notifications_enabled)
         self.assertFalse(reloaded.popup_alerts_enabled)
 
     def test_corrupt_file_falls_back_to_defaults(self):

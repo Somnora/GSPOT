@@ -113,6 +113,7 @@ def make_app(**status_kwargs):
         mock_settings.return_value = MagicMock(
             check_interval_seconds=300,
             auto_renew_enabled=True,
+            notifications_enabled=True,
             popup_alerts_enabled=True,
             auto_renew_threshold_minutes=10,
         )

@@ -42,7 +42,9 @@ To keep the primary tray menu lightweight and clutter-free, pro-developer utilit
 - **Switch SDK Profile / Config:** Submenu to list and activate named `gcloud` configuration profiles (`default`, `staging`, `production`).
 - **Billing & Spend Snapshot:** Real-time visibility into project billing account linkage and status, with automatic fallback when missing billing IAM permissions.
 - **Auto-Renew Tokens:** Toggleable background watcher that performs a real non-interactive refresh (via `gcloud config config-helper --min-expiry`) when fewer than 10 minutes remain. If the refresh does not extend the token, the underlying session has expired and G-Spot says so rather than reporting a success it didn't achieve.
-- **Session Policy:** Direct links to the settings that actually govern how long your credentials live. Token lifetime is **not** a local setting — session length for Google Cloud (which covers the `gcloud` CLI and ADC, not just the web console) is a Google Workspace admin policy, configurable between 1 and 24 hours by someone holding the Security Settings privilege. G-Spot detects whether your active account belongs to a Workspace domain and either links you to the right admin page or explains why no such policy exists for a personal account.
+- **Desktop Notifications:** Toggleable via `Desktop Notifications: [ON/OFF]` to enable or disable system notification toasts and banners when credential status changes.
+- **Popup on Auth Loss:** Toggleable via `Popup on Auth Loss: [ON/OFF]` to enable or disable the interactive modal dialog window when authentication is lost, with an instant preview action `Test Auth Loss Popup Now`.
+- **Session Policy:** Direct links to the settings that actually govern how long your credentials live. Token lifetime is not a local setting - session length for Google Cloud (which covers the `gcloud` CLI and ADC, not just the web console) is a Google Workspace admin policy, configurable between 1 and 24 hours by someone holding the Security Settings privilege. G-Spot detects whether your active account belongs to a Workspace domain and either links you to the right admin page or explains why no such policy exists for a personal account.
 
 ---
 
@@ -53,18 +55,19 @@ To keep the primary tray menu lightweight and clutter-free, pro-developer utilit
 
 ### Windows — Download the `.exe` (Recommended)
 
-1. Download **`GSPOT.exe`** from the [latest GitHub Release](https://github.com/Somnora/GSPOT/releases) or find it directly in [`windows/GSPOT.exe`](windows/GSPOT.exe).
+1. Download **`GSPOT.exe`** directly from [`windows/GSPOT.exe`](windows/GSPOT.exe) or the root [`GSPOT.exe`](GSPOT.exe) (also available on the [latest GitHub Release](https://github.com/Somnora/GSPOT/releases)).
 2. Double-click **`GSPOT.exe`** to launch.
 3. G-Spot will appear in your Windows notification area / taskbar tray (bottom-right near the clock, or inside the `^` overflow menu).
 4. Both **left-click** and **right-click** open the status menu and quick switcher.
 
 ### macOS — Download the `.dmg` (Recommended)
 
-1. Download `G-Spot-1.0.0.dmg` from the [latest GitHub Release](https://github.com/Somnora/GSPOT/releases).
+1. Download **`G-Spot-1.0.0.dmg`** directly from [`macos/G-Spot-1.0.0.dmg`](macos/G-Spot-1.0.0.dmg) or the root [`G-Spot-1.0.0.dmg`](G-Spot-1.0.0.dmg) (also available on the [latest GitHub Release](https://github.com/Somnora/GSPOT/releases)).
 2. Open the `.dmg` and drag **G-Spot.app** into your **Applications** folder.
 3. Launch **G-Spot** from Launchpad or Spotlight.
 
 > **Note:** On first launch macOS may show a Gatekeeper warning since the app is not notarized. Right-click the app → **Open** → **Open** to bypass.
+
 
 ### From Source (All Platforms)
 

@@ -130,6 +130,7 @@ class GSpotApp:
         self.status = GSpotStatus()
         self.previous_state: Optional[AuthState] = None
         self.notifier = NotificationManager()
+        self.notifier.notifications_enabled = self.settings.notifications_enabled
         self.notifier.popup_enabled = self.settings.popup_alerts_enabled
         self._stop_event = threading.Event()
         self._refresh_event = threading.Event()
@@ -295,13 +296,19 @@ class GSpotApp:
             MenuItem(auto_renew_label, self._on_toggle_auto_renew)
         )
 
-        # 7h. Popup Alerts on Auth Loss Toggle
+        # 7h. Desktop Notifications Toggle
+        notif_label = "Desktop Notifications: [ON]" if self.settings.notifications_enabled else "Desktop Notifications: [OFF]"
+        dev_tools_items.append(
+            MenuItem(notif_label, self._on_toggle_notifications)
+        )
+
+        # 7i. Popup Alerts on Auth Loss Toggle
         popup_label = "Popup on Auth Loss: [ON]" if self.settings.popup_alerts_enabled else "Popup on Auth Loss: [OFF]"
         dev_tools_items.append(
             MenuItem(popup_label, self._on_toggle_popup_alerts)
         )
 
-        # 7i. Test Popup Alert Action
+        # 7j. Test Popup Alert Action
         dev_tools_items.append(
             MenuItem("Test Auth Loss Popup Now", self._on_test_popup)
         )
@@ -471,6 +478,7 @@ class GSpotApp:
             s.account_domain,
             s.is_personal_account,
             self.settings.auto_renew_enabled,
+            self.settings.notifications_enabled,
             self.settings.popup_alerts_enabled,
             tuple(self.settings.quick_links),
             self._is_checking,
@@ -503,6 +511,7 @@ class GSpotApp:
 
         try:
             new_status = fetch_full_status(force_slow_refresh=force_slow_refresh)
+            self.notifier.notifications_enabled = self.settings.notifications_enabled
             self.notifier.popup_enabled = self.settings.popup_alerts_enabled
             self.notifier.handle_state_transition(
                 new_status.state,
@@ -723,6 +732,20 @@ class GSpotApp:
         )
         self._update_ui()
 
+    def _on_toggle_notifications(self, icon, item) -> None:
+        """Toggles desktop notification banners and persists the choice."""
+        self.settings.notifications_enabled = not self.settings.notifications_enabled
+        self.notifier.notifications_enabled = self.settings.notifications_enabled
+        saved = self.settings.save()
+        status_str = "Enabled" if self.settings.notifications_enabled else "Disabled"
+        suffix = "" if saved else " (could not save preference)"
+        self.notifier.send_notification(
+            "G-Spot: Notifications Updated",
+            f"Desktop notification banners are now {status_str}.{suffix}",
+            force=True,
+        )
+        self._update_ui()
+
     def _on_toggle_popup_alerts(self, icon, item) -> None:
         """Toggles modal popup alerts on auth loss and persists the choice."""
         self.settings.popup_alerts_enabled = not self.settings.popup_alerts_enabled
@@ -732,7 +755,8 @@ class GSpotApp:
         suffix = "" if saved else " (could not save preference)"
         self.notifier.send_notification(
             "G-Spot: Popup Alerts Updated",
-            f"Interactive popup alerts on auth loss are now {status_str}.{suffix}"
+            f"Interactive popup alerts on auth loss are now {status_str}.{suffix}",
+            force=True,
         )
         self._update_ui()
 

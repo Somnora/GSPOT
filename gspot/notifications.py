@@ -18,6 +18,7 @@ class NotificationManager:
     def __init__(self, app_name: str = "G-Spot"):
         self.app_name = app_name
         self.last_state: Optional[AuthState] = None
+        self.notifications_enabled: bool = True
         self.popup_enabled: bool = True
         self._notify_handler: Optional[Callable[[str, str], None]] = None
 
@@ -25,8 +26,12 @@ class NotificationManager:
         """Sets an optional native notification handler (e.g. pystray.Icon.notify)."""
         self._notify_handler = handler
 
-    def send_notification(self, title: str, message: str, timeout: int = 10) -> bool:
+    def send_notification(self, title: str, message: str, timeout: int = 10, force: bool = False) -> bool:
         """Sends a native desktop notification safely with OS-specific fallbacks."""
+        if not self.notifications_enabled and not force:
+            logger.debug("Desktop notifications disabled; skipping: %s - %s", title, message)
+            return False
+
         # 0. Try active tray icon notify handler if available
         if self._notify_handler:
             try:

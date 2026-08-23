@@ -225,6 +225,23 @@ class TestStartupAlerting(unittest.TestCase):
 
         self.assertFalse(mock_notify.called)
 
+    @patch("gspot.notifications.notification.notify")
+    def test_notifications_disabled_suppresses_banners(self, mock_notify):
+        mgr = NotificationManager()
+        mgr.notifications_enabled = False
+        mgr.handle_state_transition(AuthState.RED, None)
+
+        self.assertFalse(mock_notify.called)
+
+    @patch("gspot.notifications.notification.notify")
+    def test_notifications_disabled_respects_force(self, mock_notify):
+        mgr = NotificationManager()
+        mgr.notifications_enabled = False
+        result = mgr.send_notification("Title", "Message", force=True)
+
+        self.assertTrue(result)
+        self.assertTrue(mock_notify.called)
+
 
 class TestSessionPolicyDetection(unittest.TestCase):
     """Session length is a Workspace policy, so the account domain decides the UI."""
@@ -346,6 +363,18 @@ class TestAppBehavior(unittest.TestCase):
             app._on_toggle_auto_renew(None, None)
 
         self.assertFalse(app.settings.auto_renew_enabled)
+        self.assertTrue(mock_save.called)
+
+    def test_toggling_notifications_persists_and_updates_notifier(self):
+        app = self._make_app(GSpotStatus())
+
+        with patch.object(app.settings, "save", return_value=True) as mock_save, \
+             patch.object(app.notifier, "send_notification"), \
+             patch.object(app, "_update_ui"):
+            app._on_toggle_notifications(None, None)
+
+        self.assertFalse(app.settings.notifications_enabled)
+        self.assertFalse(app.notifier.notifications_enabled)
         self.assertTrue(mock_save.called)
 
     def test_toggling_popups_persists_and_updates_notifier(self):
