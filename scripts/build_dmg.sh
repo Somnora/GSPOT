@@ -7,7 +7,7 @@ cd "$DIR"
 echo "=== Packaging G-Spot into macOS .dmg ==="
 
 APP_NAME="G-Spot"
-VERSION="1.0.0"
+VERSION="1.0.1"
 DMG_NAME="${APP_NAME}-${VERSION}.dmg"
 STAGING_DIR="dist/dmg_staging"
 FINAL_DMG="dist/${DMG_NAME}"

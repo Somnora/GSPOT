@@ -7,7 +7,7 @@ import threading
 import time
 import webbrowser
 from datetime import datetime
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import pystray
 from pystray import Menu, MenuItem
@@ -15,6 +15,43 @@ from pystray import Menu, MenuItem
 from gspot.clipboard import copy_to_clipboard
 
 logger = logging.getLogger(__name__)
+
+
+def _is_main_thread() -> bool:
+    return threading.current_thread() is threading.main_thread()
+
+
+def _call_on_main_thread(fn: Callable[[], None]) -> None:
+    """
+    Runs fn on the main thread: inline if already there, else queued.
+
+    AppKit is main-thread-only. Up to macOS 26 an NSStatusItem tolerated being
+    mutated from a background thread, but from macOS 27 status items are backed
+    by a FrontBoard scene that traps (SIGTRAP, "assertBarrierOnQueue") on any
+    off-main-thread change. Every pystray icon/title/menu/visibility change
+    therefore has to be marshalled to the main thread, or the app dies a few
+    seconds after launch and silently vanishes from the menu bar.
+
+    Off macOS this is a plain call: pystray's other backends already accept
+    cross-thread updates, and that is how the app has always driven them.
+    """
+    if sys.platform != "darwin" or _is_main_thread():
+        fn()
+        return
+
+    def _guarded() -> None:
+        # An exception escaping into the Cocoa run loop is reported and
+        # swallowed at best, so log it here where it is still readable.
+        try:
+            fn()
+        except Exception:
+            logger.exception("Main-thread UI task failed")
+
+    # Queued with performSelectorOnMainThread in the common run-loop modes, so
+    # it runs even while the user has the menu open. Calls made before the
+    # Cocoa run loop starts simply wait for it.
+    from PyObjCTools import AppHelper
+    AppHelper.callAfter(_guarded)
 
 
 def _patch_pystray_retina() -> None:
@@ -135,7 +172,12 @@ class GSpotApp:
         self._stop_event = threading.Event()
         self._refresh_event = threading.Event()
         self._is_checking = False
-        self._lock = threading.Lock()
+        # Re-entrant: the worker calls _update_ui while holding it, and off
+        # macOS that applies the update inline, which takes it again.
+        self._lock = threading.RLock()
+        # Coalesces bursts of background UI requests into one main-thread pass.
+        self._ui_pending_lock = threading.Lock()
+        self._ui_update_pending = False
 
         # Baseline for the rebuild guard in _update_ui.
         self._last_menu_signature = self._menu_signature()
@@ -485,17 +527,42 @@ class GSpotApp:
         )
 
     def _update_ui(self) -> None:
-        """Updates the system tray icon, tooltip, and menu in a thread-safe way."""
-        try:
-            self.icon.icon = create_tray_icon(self.status.state)
-            self.icon.title = self.status.tooltip
+        """
+        Refreshes the tray icon, tooltip, and menu from the current status.
 
-            signature = self._menu_signature()
-            if signature != self._last_menu_signature:
-                self.icon.menu = self._build_menu()
-                self._last_menu_signature = signature
-        except Exception as e:
-            logger.warning("Error updating tray UI: %s", str(e))
+        Safe to call from any thread. On macOS a call from a background thread
+        only schedules the refresh on the main thread (see _call_on_main_thread)
+        and returns at once; several requests made before it runs collapse into
+        one pass that reads whatever the status is by then.
+        """
+        if sys.platform == "darwin" and not _is_main_thread():
+            with self._ui_pending_lock:
+                if self._ui_update_pending:
+                    return
+                self._ui_update_pending = True
+            _call_on_main_thread(self._apply_ui)
+            return
+
+        self._apply_ui()
+
+    def _apply_ui(self) -> None:
+        """Pushes the current status into pystray. Runs on the main thread on macOS."""
+        # Clear the flag before reading status, so a change that lands while
+        # this pass runs schedules a fresh one instead of being dropped.
+        with self._ui_pending_lock:
+            self._ui_update_pending = False
+
+        with self._lock:
+            try:
+                self.icon.icon = create_tray_icon(self.status.state)
+                self.icon.title = self.status.tooltip
+
+                signature = self._menu_signature()
+                if signature != self._last_menu_signature:
+                    self.icon.menu = self._build_menu()
+                    self._last_menu_signature = signature
+            except Exception as e:
+                logger.warning("Error updating tray UI: %s", str(e))
 
     def _run_check(self, force_slow_refresh: bool = False) -> None:
         """
@@ -824,8 +891,22 @@ class GSpotApp:
         self._refresh_event.set()
         self.icon.stop()
 
+    def _on_tray_ready(self, icon) -> None:
+        """
+        pystray setup callback: shows the icon, then starts polling.
+
+        pystray calls this on its own helper thread, and its default setup sets
+        icon.visible from there - which touches the status item, so on macOS
+        that change is marshalled to the main thread too. The worker starts
+        only after the icon exists, so its first update has something to update.
+        """
+        def show() -> None:
+            icon.visible = True
+            logger.info("Tray icon is up.")
+
+        _call_on_main_thread(show)
+        threading.Thread(target=self._worker_loop, daemon=True, name="gspot-worker").start()
+
     def run(self) -> None:
-        """Starts background worker thread and runs pystray main loop."""
-        worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
-        worker_thread.start()
-        self.icon.run()
+        """Runs the pystray main loop; polling starts once the tray is ready."""
+        self.icon.run(setup=self._on_tray_ready)

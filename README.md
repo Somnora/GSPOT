@@ -62,11 +62,11 @@ To keep the primary tray menu lightweight and clutter-free, pro-developer utilit
 
 ### macOS — Download the `.dmg` (Recommended)
 
-1. Download **`G-Spot-1.0.0.dmg`** directly from [`macos/G-Spot-1.0.0.dmg`](macos/G-Spot-1.0.0.dmg) or the root [`G-Spot-1.0.0.dmg`](G-Spot-1.0.0.dmg) (also available on the [latest GitHub Release](https://github.com/Somnora/GSPOT/releases)).
+1. Download the `.dmg` from the **[latest GitHub Release](https://github.com/Somnora/GSPOT/releases/latest)**. Use v1.0.1 or newer: 1.0.0 crashes on launch on macOS 27, and the `.dmg` files committed in this repo are that old 1.0.0 build.
 2. Open the `.dmg` and drag **G-Spot.app** into your **Applications** folder.
-3. Launch **G-Spot** from Launchpad or Spotlight.
+3. Launch **G-Spot** from Launchpad or Spotlight. Apple Silicon only.
 
-> **Note:** On first launch macOS may show a Gatekeeper warning since the app is not notarized. Right-click the app → **Open** → **Open** to bypass.
+> **Note:** The app is not notarized, so macOS blocks the first launch. On macOS 15 and later, open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to the G-Spot message.
 
 
 ### From Source (All Platforms)
@@ -99,10 +99,11 @@ pip install pyinstaller
 
 #### macOS (`.dmg`):
 ```bash
+# Run from the repo root (same steps as CI)
 pip install pyinstaller
-python macos/generate_icns.py   # Generate macOS .icns app icon
-pyinstaller macos/G-Spot.spec --noconfirm --clean
-bash macos/build_dmg.sh         # Output: dist/G-Spot-1.0.0.dmg
+python scripts/generate_icns.py   # Generate macOS .icns app icon
+pyinstaller G-Spot.spec --noconfirm --clean
+bash scripts/build_dmg.sh         # Output: dist/G-Spot-1.0.1.dmg
 ```
 
 ### Command Line Options

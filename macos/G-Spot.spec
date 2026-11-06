@@ -13,6 +13,7 @@ a = Analysis(
     hiddenimports=[
         'pystray',
         'pystray._darwin',
+        'PyObjCTools.AppHelper',  # main-thread UI dispatch (gspot.app._call_on_main_thread)
         'PIL',
         'PIL.Image',
         'PIL.ImageDraw',
@@ -71,8 +72,8 @@ app = BUNDLE(
         'CFBundleName': 'G-Spot',
         'CFBundleDisplayName': 'G-Spot',
         'CFBundleIdentifier': 'com.somnora.gspot',
-        'CFBundleVersion': '1.0.0',
-        'CFBundleShortVersionString': '1.0.0',
+        'CFBundleVersion': '1.0.1',
+        'CFBundleShortVersionString': '1.0.1',
         'LSUIElement': True,
         'NSHighResolutionCapable': True,
         'NSHumanReadableCopyright': 'Copyright © 2026 Somnora. MIT License.',

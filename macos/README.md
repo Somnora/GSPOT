@@ -1,13 +1,11 @@
 # G-Spot for macOS
 
-Standalone Google Cloud SDK status monitor & menu bar app for macOS (Apple Silicon & Intel).
+Standalone Google Cloud SDK status monitor & menu bar app for macOS (Apple Silicon).
 
 ## Quick Start (Precompiled .dmg)
 
-A ready-to-use standalone installer is included directly in this directory:
-
-1. Double-click **[`G-Spot-1.0.0.dmg`](G-Spot-1.0.0.dmg)** (or [`G-Spot.dmg`](G-Spot.dmg)).
-2. Drag **G-Spot.app** into your `/Applications` folder.
+1. Download the `.dmg` from the **[latest GitHub Release](https://github.com/Somnora/GSPOT/releases/latest)** (v1.0.1 or newer). The `.dmg` in this directory is the old 1.0.0 build, which crashes on launch on macOS 27.
+2. Open it and drag **G-Spot.app** into your `/Applications` folder.
 3. Launch **G-Spot** from Launchpad or Spotlight.
 4. Look for the Cloud icon in your top macOS menu bar.
 
@@ -29,11 +27,11 @@ source .venv/bin/activate
 pip install -r requirements.txt
 pip install pyinstaller
 
-# 3. Generate icon & compile .app / .dmg
-python macos/generate_icns.py
-pyinstaller macos/G-Spot.spec --noconfirm --clean
-bash macos/build_dmg.sh
-# Output is saved to macos/G-Spot-1.0.0.dmg and dist/G-Spot-1.0.0.dmg
+# 3. Generate icon & compile .app / .dmg (run from the repo root, same as CI)
+python scripts/generate_icns.py
+pyinstaller G-Spot.spec --noconfirm --clean
+bash scripts/build_dmg.sh
+# Output is saved to dist/G-Spot-1.0.1.dmg
 ```
 
 ---
