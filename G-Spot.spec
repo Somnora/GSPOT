@@ -91,9 +91,12 @@ app = BUNDLE(
         'CFBundleShortVersionString': VERSION,
         'LSUIElement': True,
         'NSHighResolutionCapable': True,
-        # A menu bar app has no windows, which is what automatic termination
-        # looks for; macOS 27 was quietly ending it. Also opt out of sudden
-        # termination and App Nap, which froze the poller for minutes.
+        # Explicit opt-outs, so neither automatic termination (which targets
+        # apps with no windows, i.e. every menu bar app) nor sudden
+        # termination can end the tray, and App Nap can't stall its poller.
+        # AppKit still logs "_kLSApplicationWouldBeTerminatedByTALKey=1" for
+        # any windowless app; that only records "no windows open" and stays
+        # 1 even with automatic termination unsupported.
         'NSSupportsAutomaticTermination': False,
         'NSSupportsSuddenTermination': False,
         'NSAppSleepDisabled': True,
