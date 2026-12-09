@@ -39,6 +39,12 @@ SLOW_CALL_REFRESH_EVERY_N_POLLS = 6
 WAKE_DETECT_SLICE_SECONDS = 30
 WAKE_JUMP_TOLERANCE_SECONDS = 60
 
+# After opening the sign-in terminal, re-check this often until the status
+# turns green (or the window below runs out), so the icon goes green within
+# seconds of the browser login finishing instead of at the next 5-minute poll.
+REAUTH_BURST_INTERVAL_SECONDS = 4
+REAUTH_BURST_TIMEOUT_SECONDS = 120
+
 # Vertex/Gen AI SDK location. The current docs use the global endpoint,
 # which has better availability than a single region.
 DEFAULT_VERTEX_LOCATION = "global"

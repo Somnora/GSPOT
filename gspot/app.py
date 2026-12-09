@@ -21,6 +21,8 @@ from gspot.config import (
     GCP_CONSOLE_URL,
     GCP_QUICK_LINKS,
     GSpotStatus,
+    REAUTH_BURST_INTERVAL_SECONDS,
+    REAUTH_BURST_TIMEOUT_SECONDS,
     SESSION_REAUTH_DOCS_URL,
     WAKE_DETECT_SLICE_SECONDS,
     WAKE_JUMP_TOLERANCE_SECONDS,
@@ -193,6 +195,12 @@ class GSpotApp:
         # Re-entrant: the worker calls _update_ui while holding it, and off
         # macOS that applies the update inline, which takes it again.
         self._lock = threading.RLock()
+        # Serializes whole status checks, so a post-login burst and the
+        # worker's own poll never interleave their transitions. Re-entrant
+        # because a successful auto-renew re-checks from inside a check.
+        self._check_lock = threading.RLock()
+        # Set to cancel the running post-login burst poll, if any.
+        self._reauth_cancel: Optional[threading.Event] = None
         # Coalesces bursts of background UI requests into one main-thread pass.
         self._ui_pending_lock = threading.Lock()
         self._ui_update_pending = False
@@ -609,6 +617,15 @@ class GSpotApp:
         so flipping it on every background poll rebuilt the menu twice per
         poll - dismissing it if the user happened to have it open.
         """
+        with self._check_lock:
+            self._run_check_locked(force_slow_refresh, show_progress, allow_auto_renew)
+
+    def _run_check_locked(
+        self,
+        force_slow_refresh: bool,
+        show_progress: bool,
+        allow_auto_renew: bool,
+    ) -> None:
         if show_progress:
             with self._lock:
                 self._is_checking = True
@@ -752,13 +769,8 @@ class GSpotApp:
             self._run_check(force_slow_refresh=signaled or woke, show_progress=signaled)
 
     def _on_connect_all(self, icon, item) -> None:
-        """Spawns terminal for interactive auth login, then refreshes."""
-        def task():
-            launch_auth_terminal()
-            time.sleep(3)
-            self.trigger_refresh()
-
-        threading.Thread(target=task, daemon=True).start()
+        """Menu action: interactive User + ADC login, then watch for it to land."""
+        self._trigger_reauth()
 
     def _on_switch_project(self, project_id: str) -> None:
         """Switches active gcloud project asynchronously."""
@@ -920,13 +932,50 @@ class GSpotApp:
         )
 
     def _trigger_reauth(self) -> None:
-        """Triggers interactive terminal authentication and scheduled refresh."""
+        """
+        Opens the sign-in terminal, then burst-polls until the status is green.
+
+        Shared by Connect All and every popup's confirm button. Clicking again
+        cancels the previous burst, so two sign-in attempts never poll twice.
+        """
+        cancel = threading.Event()
+        with self._lock:
+            previous = self._reauth_cancel
+            self._reauth_cancel = cancel
+        if previous is not None:
+            previous.set()
+
         def task():
             launch_auth_terminal()
-            time.sleep(3)
-            self.trigger_refresh()
+            self._burst_poll_until_green(cancel)
 
-        threading.Thread(target=task, daemon=True).start()
+        threading.Thread(target=task, daemon=True, name="gspot-reauth").start()
+
+    def _burst_poll_until_green(self, cancel: threading.Event) -> bool:
+        """
+        Re-checks every REAUTH_BURST_INTERVAL_SECONDS until the status turns
+        green, the burst is cancelled, the app quits, or
+        REAUTH_BURST_TIMEOUT_SECONDS pass. Returns True if it reached green.
+
+        A browser SSO + ADC login takes anywhere from seconds to a couple of
+        minutes, and one fixed re-check a few seconds in nearly always missed
+        it, leaving the icon red until the next scheduled poll.
+        """
+        deadline = time.monotonic() + REAUTH_BURST_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if cancel.wait(REAUTH_BURST_INTERVAL_SECONDS) or self._stop_event.is_set():
+                return False
+            self._run_check()
+            with self._lock:
+                if self.status.state == AuthState.GREEN:
+                    logger.info("Sign-in detected; stopping post-login polling.")
+                    return True
+        logger.info(
+            "Status not green %ds after opening the sign-in terminal; "
+            "back to the normal poll interval.",
+            REAUTH_BURST_TIMEOUT_SECONDS,
+        )
+        return False
 
     def _on_open_console(self, icon, item) -> None:
         """Opens GCP Console in default web browser."""
@@ -971,6 +1020,10 @@ class GSpotApp:
         logger.info("Quitting G-Spot...")
         self._stop_event.set()
         self._refresh_event.set()
+        with self._lock:
+            burst = self._reauth_cancel
+        if burst is not None:
+            burst.set()
         self.icon.stop()
 
     def _on_tray_ready(self, icon) -> None:

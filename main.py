@@ -12,14 +12,32 @@ display; those paths never import the tray or pystray.
 
 import argparse
 import logging
+import logging.handlers
+import os
 import sys
+from typing import List, Optional
+
 from gspot import __app_name__, __version__
 from gspot.config import DEFAULT_CHECK_INTERVAL_SECONDS
 # Safe at module scope: gspot.headless pulls in no GUI dependencies.
 from gspot.headless import DEFAULT_CHECK_MIN_MINUTES, DEFAULT_RENEW_MIN_MINUTES
+from gspot.instance_lock import LOCK_FILE_NAME, SingleInstanceLock, read_holder_pid
+from gspot.settings import get_config_dir
+
+logger = logging.getLogger("gspot.main")
+
+LOG_FILE_NAME = "gspot.log"
+LOG_MAX_BYTES = 2_000_000
+LOG_BACKUP_COUNT = 3
+
+# Flags that print something for the user to read. A windowed Windows build
+# has no console, so it must attach to the parent's before argparse writes.
+CONSOLE_FLAGS = frozenset({
+    "-h", "--help", "-v", "--version", "--status", "--check", "--renew",
+})
 
 
-def parse_args():
+def parse_args(argv: Optional[List[str]] = None):
     parser = argparse.ArgumentParser(
         prog="gspot",
         description=f"{__app_name__} v{__version__}: Google Status, Project, & Optimization Tool",
@@ -92,7 +110,7 @@ def parse_args():
         ),
     )
 
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def run_headless(args) -> int:
@@ -125,34 +143,33 @@ def _attach_console_on_windows():
             pass
 
 
-def main():
-    args = parse_args()
+def wants_console(argv: List[str]) -> bool:
+    """True when the command line asks for output a console has to show."""
+    return any(arg in CONSOLE_FLAGS for arg in argv)
 
-    if args.status or args.check or args.renew:
-        _attach_console_on_windows()
-        # Quiet by default: stdout is the machine-readable surface here, and
-        # INFO chatter on stderr is noise in a CI log.
-        logging.basicConfig(
-            level=logging.DEBUG if args.debug else logging.WARNING,
-            format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
-            datefmt="%H:%M:%S",
-        )
-        sys.exit(run_headless(args))
 
-    import os, threading
-    from gspot.settings import get_config_dir
+def make_log_file_handler(path: str) -> logging.Handler:
+    """The tray's log file: rotated, so a long-running daemon can't fill the disk."""
+    return logging.handlers.RotatingFileHandler(
+        path,
+        maxBytes=LOG_MAX_BYTES,
+        backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
 
-    log_level = logging.DEBUG if args.debug else logging.INFO
+
+def _configure_tray_logging(debug: bool) -> None:
+    import threading
+
     log_dir = get_config_dir()
     os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, "gspot.log")
 
     logging.basicConfig(
-        level=log_level,
+        level=logging.DEBUG if debug else logging.INFO,
         format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
         datefmt="%H:%M:%S",
         handlers=[
-            logging.FileHandler(log_file, encoding="utf-8"),
+            make_log_file_handler(os.path.join(log_dir, LOG_FILE_NAME)),
             logging.StreamHandler(sys.stderr) if sys.stderr else logging.NullHandler(),
         ],
     )
@@ -166,23 +183,63 @@ def main():
             "Uncaught thread exception:", exc_info=(args.exc_type, args.exc_value, args.exc_traceback)
         )
 
-    logging.info("Starting %s v%s...", __app_name__, __version__)
 
-    # Imported here rather than at module scope so that the headless paths
-    # above never pull in pystray, which raises on a machine with no display.
-    from gspot.app import GSpotApp
+def run_tray(args) -> int:
+    """Runs the tray app, unless another copy already is. Returns the exit code."""
+    _configure_tray_logging(args.debug)
 
-    app = GSpotApp(check_interval=args.interval)
-    logging.info("Check interval set to %d seconds.", app.check_interval)
+    lock = SingleInstanceLock(os.path.join(get_config_dir(), LOCK_FILE_NAME))
+    if not lock.acquire():
+        holder = read_holder_pid(lock.path)
+        logger.warning(
+            "%s is already running%s; this copy will exit. (Lock file: %s)",
+            __app_name__,
+            f" (pid {holder})" if holder else "",
+            lock.path,
+        )
+        return 0
 
     try:
-        app.run()
-    except KeyboardInterrupt:
-        logging.info("Shutting down %s...", __app_name__)
-        sys.exit(0)
-    except Exception:
-        logging.critical("Fatal error running app.run()", exc_info=True)
-        sys.exit(1)
+        logger.info("Starting %s v%s...", __app_name__, __version__)
+
+        # Imported here rather than at module scope so that the headless paths
+        # never pull in pystray, which raises on a machine with no display.
+        from gspot.app import GSpotApp
+
+        app = GSpotApp(check_interval=args.interval)
+        logger.info("Check interval set to %d seconds.", app.check_interval)
+
+        try:
+            app.run()
+        except KeyboardInterrupt:
+            logger.info("Shutting down %s...", __app_name__)
+        except Exception:
+            logger.critical("Fatal error running app.run()", exc_info=True)
+            return 1
+        return 0
+    finally:
+        lock.release()
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    argv = sys.argv[1:] if argv is None else list(argv)
+
+    # Before parse_args: --help and --version print and exit inside argparse.
+    if wants_console(argv):
+        _attach_console_on_windows()
+    args = parse_args(argv)
+
+    if args.status or args.check or args.renew:
+        # Quiet by default: stdout is the machine-readable surface here, and
+        # INFO chatter on stderr is noise in a CI log.
+        logging.basicConfig(
+            level=logging.DEBUG if args.debug else logging.WARNING,
+            format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
+            datefmt="%H:%M:%S",
+        )
+        sys.exit(run_headless(args))
+
+    sys.exit(run_tray(args))
 
 
 if __name__ == "__main__":

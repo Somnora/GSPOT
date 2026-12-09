@@ -660,13 +660,17 @@ class TestGSpotApp(unittest.TestCase):
 class TestTerminalAndClipboard(unittest.TestCase):
     """Test cross-platform interactive terminal launching and clipboard."""
 
-    @patch("subprocess.Popen")
-    def test_launch_terminal_macos(self, mock_popen):
+    @patch("subprocess.run")
+    def test_launch_terminal_macos(self, mock_run):
         from gspot.terminal import launch_auth_terminal
-        with patch("sys.platform", "darwin"):
+        mock_run.return_value = MagicMock(returncode=0, stderr="")
+        with patch("sys.platform", "darwin"), \
+             patch.dict("os.environ", {"GSPOT_TERMINAL": "terminal"}):
             res = launch_auth_terminal()
-            self.assertTrue(res)
-            self.assertTrue(mock_popen.called)
+        self.assertTrue(res)
+        argv = mock_run.call_args[0][0]
+        self.assertEqual(argv[:2], ["osascript", "-e"])
+        self.assertIn('tell application "Terminal"', argv[2])
 
     @patch("subprocess.Popen")
     def test_clipboard_copy(self, mock_popen):

@@ -77,5 +77,12 @@ app = BUNDLE(
         'LSUIElement': True,
         'NSHighResolutionCapable': True,
         'NSHumanReadableCopyright': 'Copyright © 2026 Somnora. MIT License.',
+        # Shown in the Automation permission prompt. G-Spot scripts Terminal
+        # (or iTerm) to run the gcloud sign-in, and System Events to show
+        # re-authentication alerts.
+        'NSAppleEventsUsageDescription': (
+            'G-Spot opens Terminal or iTerm to run the gcloud sign-in for you, '
+            'and uses System Events to show re-authentication alerts.'
+        ),
     },
 )

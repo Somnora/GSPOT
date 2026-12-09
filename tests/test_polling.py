@@ -457,9 +457,9 @@ class TestTerminalQuoting(unittest.TestCase):
     """AUTH_COMMAND is a constant today; the quoting should hold anyway."""
 
     def test_applescript_escapes_quotes_and_backslashes(self):
-        from gspot.terminal import _applescript_string
-        self.assertEqual(_applescript_string('a"b'), 'a\\"b')
-        self.assertEqual(_applescript_string("a\\b"), "a\\\\b")
+        from gspot.applescript import applescript_string
+        self.assertEqual(applescript_string('a"b'), 'a\\"b')
+        self.assertEqual(applescript_string("a\\b"), "a\\\\b")
 
     @patch("subprocess.Popen")
     def test_windows_launch_uses_no_shell(self, mock_popen):
@@ -472,30 +472,33 @@ class TestTerminalQuoting(unittest.TestCase):
         self.assertEqual(args[0], ["cmd.exe", "/k", AUTH_COMMAND])
         self.assertNotIn("shell", kwargs)
 
-    @patch("subprocess.Popen")
-    def test_macos_command_is_escaped_into_the_applescript(self, mock_popen):
+    @patch("subprocess.run")
+    def test_macos_command_is_escaped_into_the_applescript(self, mock_run):
         from gspot.terminal import launch_auth_terminal
+        mock_run.return_value = MagicMock(returncode=0, stderr="")
         with patch("sys.platform", "darwin"), \
+             patch.dict(os.environ, {"GSPOT_TERMINAL": "terminal"}), \
              patch("gspot.terminal.AUTH_COMMAND", 'echo "hi"'):
             self.assertTrue(launch_auth_terminal())
 
-        script = mock_popen.call_args[0][0][2]
+        script = mock_run.call_args[0][0][2]
         self.assertIn('do script "echo \\"hi\\""', script)
 
     @patch("shutil.which")
     @patch("subprocess.Popen")
-    def test_linux_fallback_terminal_gets_one_quoted_word(self, mock_popen, mock_which):
+    def test_linux_xterm_gets_argv_tokens_not_one_string(self, mock_popen, mock_which):
         from gspot.terminal import launch_auth_terminal
         mock_which.side_effect = lambda b: "/usr/bin/xterm" if b == "xterm" else None
 
         with patch("sys.platform", "linux"), \
+             patch.dict(os.environ, {"SHELL": "/bin/zsh"}), \
              patch("gspot.terminal.AUTH_COMMAND", "echo it's fine"):
             self.assertTrue(launch_auth_terminal())
 
         argv = mock_popen.call_args[0][0]
-        self.assertEqual(argv[:2], ["/usr/bin/xterm", "-e"])
-        # The apostrophe must not break out of the quoted shell word.
-        self.assertIn("'\"'\"'", argv[2])
+        self.assertEqual(argv[:4], ["/usr/bin/xterm", "-e", "sh", "-c"])
+        # Passed as its own argv token, the apostrophe needs no quoting.
+        self.assertEqual(argv[4], "echo it's fine; exec /bin/zsh")
 
     @patch("shutil.which")
     @patch("subprocess.Popen")
@@ -503,11 +506,12 @@ class TestTerminalQuoting(unittest.TestCase):
         from gspot.terminal import launch_auth_terminal
         mock_which.side_effect = lambda b: "/usr/bin/gnome-terminal" if b == "gnome-terminal" else None
 
-        with patch("sys.platform", "linux"):
+        with patch("sys.platform", "linux"), \
+             patch("gspot.gcloud.find_gcloud_binary", return_value=None):
             self.assertTrue(launch_auth_terminal())
 
         argv = mock_popen.call_args[0][0]
-        self.assertEqual(argv[:3], ["/usr/bin/gnome-terminal", "--", "bash"])
+        self.assertEqual(argv[:3], ["/usr/bin/gnome-terminal", "--", "sh"])
         self.assertEqual(argv[3], "-c")
 
 
