@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -527,6 +528,47 @@ def get_effective_adc_path() -> str:
     return get_default_adc_path()
 
 
+def read_adc_metadata(path: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Returns (quota_project_id, type) from the ADC JSON file.
+
+    Reads only those two fields; the refresh token and client secret in the
+    same file are never returned or logged. (None, None) when the file is
+    missing or unreadable.
+    """
+    path = path or get_effective_adc_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+
+    def text(key: str) -> Optional[str]:
+        value = data.get(key)
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+    return text("quota_project_id"), text("type")
+
+
+def set_adc_quota_project(project_id: str) -> Tuple[bool, str]:
+    """Points ADC's quota project at project_id (`gcloud auth application-default set-quota-project`)."""
+    project = normalize_project_id(project_id)
+    if not project:
+        return False, "No active project to use as the ADC quota project"
+
+    # gcloud checks serviceusage.services.use on the project over the network
+    # before writing the file, so allow longer than a local read.
+    code, stdout, stderr = run_gcloud_command(
+        ["auth", "application-default", "set-quota-project", project],
+        timeout=60,
+    )
+    if code == 0:
+        return True, f"ADC quota project set to {project}"
+    return False, stderr or stdout or f"Failed to set the ADC quota project to {project}"
+
+
 def check_conflicting_env_vars() -> List[str]:
     """Identifies any environment variables that might conflict or override ADC."""
     warnings = []
@@ -561,6 +603,15 @@ def run_agent_health_doctor(status: GSpotStatus) -> Dict[str, str]:
     results["adc_file"] = f"Found at {adc_path}" if adc_exists else f"MISSING (run Connect All) at {adc_path}"
     results["token_expiry"] = status.expiry_label
 
+    results["adc_credential_type"] = status.adc_credential_type or "Unknown"
+    results["adc_quota_project"] = _describe_quota_project(status)
+
+    impersonated = os.environ.get("CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT")
+    results["impersonation"] = (
+        f"gcloud impersonates {impersonated} (CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT)"
+        if impersonated else "None"
+    )
+
     conflicts = check_conflicting_env_vars()
     results["env_conflicts"] = "None (Clean Environment)" if not conflicts else "; ".join(conflicts)
     results["billing"] = status.billing_info
@@ -568,13 +619,70 @@ def run_agent_health_doctor(status: GSpotStatus) -> Dict[str, str]:
     return results
 
 
+def _describe_quota_project(status: GSpotStatus) -> str:
+    """The health doctor's verdict on ADC's quota project."""
+    quota = status.adc_quota_project
+    project = status.valid_project_id
+    if status.adc_quota_drift:
+        return (
+            f"MISMATCH: ADC quota project is {quota} but the active project is "
+            f"{project} - Vertex AI calls may 403 or bill the wrong project. "
+            "Use 'Sync ADC Quota Project to Active Project'."
+        )
+    if quota:
+        return f"{quota} (matches active project)" if quota == project else quota
+    if not status.adc_file_exists:
+        return "Unknown (no ADC file)"
+    if status.adc_credential_type == "service_account":
+        return "Not set (service account: quota goes to its own project)"
+    return "NOT SET - user ADC calls may fail with a quota project error; sync it to the active project"
+
+
+# Shell syntaxes generate_agent_env_export can write.
+EXPORT_SHELLS = ("posix", "fish", "powershell", "dotenv")
+
+_DOTENV_SAFE = re.compile(r"[A-Za-z0-9_./:@+,=-]*")
+
+
+def default_export_shell() -> str:
+    """The export syntax for this OS: PowerShell on Windows, POSIX elsewhere."""
+    return "powershell" if sys.platform == "win32" else "posix"
+
+
+def _format_env_line(name: str, value: str, shell: str) -> str:
+    """One assignment in the given shell's syntax, with value quoted for it."""
+    if shell == "posix":
+        # Inside double quotes only \ " $ and ` are special.
+        escaped = re.sub(r'([\\"$`])', r"\\\1", value)
+        return f'export {name}="{escaped}"'
+    if shell == "fish":
+        # Inside fish single quotes only \ and ' are special.
+        escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+        return f"set -gx {name} '{escaped}'"
+    if shell == "powershell":
+        # PowerShell's escape character is the backtick.
+        escaped = re.sub(r'([`"$])', r"`\1", value)
+        return f'$env:{name} = "{escaped}"'
+    if shell == "dotenv":
+        if _DOTENV_SAFE.fullmatch(value):
+            return f"{name}={value}"
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'{name}="{escaped}"'
+    raise ValueError(f"Unsupported shell {shell!r}; expected one of {', '.join(EXPORT_SHELLS)}")
+
+
 def generate_agent_env_export(
     project_id: str,
     adc_path: Optional[str] = None,
     location: str = DEFAULT_VERTEX_LOCATION,
+    shell: str = "posix",
+    include_credentials: Optional[bool] = None,
 ) -> str:
     """
-    Generates shell export lines for AI coding agents.
+    Generates env var assignments for AI coding agents, one per line.
+
+    shell picks the syntax: "posix" (export X="v"), "fish" (set -gx X 'v'),
+    "powershell" ($env:X = "v") or "dotenv" (X=v, quoted only when needed).
 
     The Gen AI SDK routes to Vertex rather than the Gemini Developer API on a
     boolean env var plus project and location. That var was renamed from
@@ -582,18 +690,35 @@ def generate_agent_env_export(
     read by the current SDK, and it only warns when they disagree, so emitting
     both at the same value keeps older and newer toolchains working. Accepted
     true values are "true" and "1".
+
+    GOOGLE_APPLICATION_CREDENTIALS is only emitted when the ADC file isn't
+    gcloud's default (include_credentials=None): pointing it at the default is
+    a no-op for the SDKs, but a set variable trips G-Spot's own "overrides
+    gcloud ADC" warning. Pass True or False to force it either way.
     """
+    if shell not in EXPORT_SHELLS:
+        raise ValueError(f"Unsupported shell {shell!r}; expected one of {', '.join(EXPORT_SHELLS)}")
+
     resolved_adc = adc_path or get_effective_adc_path()
     resolved_proj = normalize_project_id(project_id) or ""
-    return (
-        f'export GOOGLE_CLOUD_PROJECT="{resolved_proj}"\n'
-        f'export CLOUDSDK_CORE_PROJECT="{resolved_proj}"\n'
-        f'export GOOGLE_APPLICATION_CREDENTIALS="{resolved_adc}"\n'
-        f'export VERTEX_AI_PROJECT="{resolved_proj}"\n'
-        f'export GOOGLE_CLOUD_LOCATION="{location}"\n'
-        f'export GOOGLE_GENAI_USE_VERTEXAI="true"\n'
-        f'export GOOGLE_GENAI_USE_ENTERPRISE="true"\n'
-    )
+    if include_credentials is None:
+        include_credentials = os.path.normcase(os.path.abspath(resolved_adc)) != os.path.normcase(
+            os.path.abspath(get_default_adc_path())
+        )
+
+    pairs = [
+        ("GOOGLE_CLOUD_PROJECT", resolved_proj),
+        ("CLOUDSDK_CORE_PROJECT", resolved_proj),
+    ]
+    if include_credentials:
+        pairs.append(("GOOGLE_APPLICATION_CREDENTIALS", resolved_adc))
+    pairs += [
+        ("VERTEX_AI_PROJECT", resolved_proj),
+        ("GOOGLE_CLOUD_LOCATION", location),
+        ("GOOGLE_GENAI_USE_VERTEXAI", "true"),
+        ("GOOGLE_GENAI_USE_ENTERPRISE", "true"),
+    ]
+    return "".join(_format_env_line(name, value, shell) + "\n" for name, value in pairs)
 
 
 # Returned when billing could not be read for a reason that may clear up by
@@ -836,6 +961,7 @@ def fetch_full_status(
 
     adc_path = get_effective_adc_path()
     adc_exists = os.path.isfile(adc_path)
+    adc_quota, adc_type = read_adc_metadata(adc_path) if adc_exists else (None, None)
     conflicts = check_conflicting_env_vars()
 
     # Traffic light evaluation. Everything failing can mean expired credentials
@@ -863,6 +989,8 @@ def fetch_full_status(
         accounts=accounts,
         adc_file_path=adc_path,
         adc_file_exists=adc_exists,
+        adc_quota_project=adc_quota,
+        adc_credential_type=adc_type,
         conflicting_env_vars=conflicts,
         last_checked=datetime.now(),
         error_message=_error_message_for(state),

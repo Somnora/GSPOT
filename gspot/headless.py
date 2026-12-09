@@ -1,4 +1,4 @@
-"""Headless entry points for G-Spot: --status, --check and --renew.
+"""Headless entry points for G-Spot: --status, --check, --renew and --env.
 
 This module deliberately imports nothing from gspot.app. A box reached over
 SSH has no display, and importing pystray there raises, so the tray and the
@@ -10,8 +10,15 @@ import json
 import sys
 from typing import Any, Dict, Optional, TextIO
 
-from gspot.config import AuthState, GSpotStatus
-from gspot.gcloud import fetch_full_status, renew_credentials
+from gspot.config import AuthState, GSpotStatus, normalize_project_id
+from gspot.gcloud import (
+    default_export_shell,
+    fetch_full_status,
+    find_gcloud_binary,
+    generate_agent_env_export,
+    get_active_project,
+    renew_credentials,
+)
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -39,6 +46,8 @@ def _status_payload(status: GSpotStatus) -> Dict[str, Any]:
         # Optimistic: reachability is only probed when every auth check fails,
         # so this means "not proven unreachable" rather than "just pinged it".
         "network_reachable": status.network_reachable,
+        # Added after the original seven keys; null when ADC has none.
+        "adc_quota_project": status.adc_quota_project,
     }
 
 
@@ -201,4 +210,33 @@ def cmd_renew(
         print(f"renewed: ~{minutes_after}m remaining", file=out)
     else:
         print(f"no refresh needed: ~{minutes_after}m remaining", file=out)
+    return EXIT_OK
+
+
+def cmd_env(
+    shell: Optional[str] = None,
+    stdout: Optional[TextIO] = None,
+    stderr: Optional[TextIO] = None,
+) -> int:
+    """
+    Prints the agent env vars for the active project, for
+    `eval "$(gspot --env)"` or `gspot --env --shell dotenv > .env.gcp`.
+
+    With no active project it prints nothing and exits 1, so an eval can't
+    blank out a GOOGLE_CLOUD_PROJECT that was already set.
+    """
+    out = stdout if stdout is not None else sys.stdout
+    err = stderr if stderr is not None else sys.stderr
+
+    if find_gcloud_binary() is None:
+        print("gcloud CLI not found on PATH", file=err)
+        return EXIT_FAIL
+
+    # A local config read: no auth check, no network.
+    project = get_active_project()
+    if normalize_project_id(project) is None:
+        print("no active gcloud project; run 'gcloud config set project <id>'", file=err)
+        return EXIT_FAIL
+
+    print(generate_agent_env_export(project, shell=shell or default_export_shell()), end="", file=out)
     return EXIT_OK

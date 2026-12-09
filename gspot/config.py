@@ -128,6 +128,11 @@ class GSpotStatus:
     accounts: List[Tuple[str, bool]] = field(default_factory=list)             # (email, is_active)
     adc_file_path: Optional[str] = None
     adc_file_exists: bool = False
+    # From the effective ADC JSON file: the project ADC calls are billed and
+    # quota-checked against, and the credential type ("authorized_user",
+    # "service_account", ...). Never the secrets in that file.
+    adc_quota_project: Optional[str] = None
+    adc_credential_type: Optional[str] = None
     conflicting_env_vars: List[str] = field(default_factory=list)
     last_checked: Optional[datetime] = None
     error_message: Optional[str] = None
@@ -153,6 +158,18 @@ class GSpotStatus:
     def valid_project_id(self) -> Optional[str]:
         """The active project ID, or None when it is a placeholder."""
         return normalize_project_id(self.active_project)
+
+    @property
+    def adc_quota_drift(self) -> bool:
+        """
+        True when ADC bills/quota-checks a different project than the active one.
+
+        A top cause of Vertex AI 403s and surprise bills: `gcloud config set
+        project` moves the CLI, but ADC keeps the quota project it was logged
+        in with.
+        """
+        project = self.valid_project_id
+        return bool(project and self.adc_quota_project and self.adc_quota_project != project)
 
     @property
     def tooltip(self) -> str:

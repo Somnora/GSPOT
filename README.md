@@ -31,14 +31,18 @@ G-Spot is a lightweight, cross-platform system tray application for macOS, Windo
 
 ### Developer & Agent Tools (Nested Submenu)
 To keep the primary tray menu lightweight and clutter-free, pro-developer utilities are housed in the **Developer & Agent Tools** submenu:
-- **Copy Agent Env Vars (Export):** Copies standard shell export statements directly to the system clipboard:
+- **Copy Agent Env Vars (Export):** Copies the agent environment for the active project to the clipboard, in your OS's shell syntax (PowerShell `$env:` lines on Windows, `export` lines elsewhere). `gspot --env` prints the same thing for scripts:
   ```bash
   export GOOGLE_CLOUD_PROJECT="active-project-id"
   export CLOUDSDK_CORE_PROJECT="active-project-id"
-  export GOOGLE_APPLICATION_CREDENTIALS="/path/to/application_default_credentials.json"
   export VERTEX_AI_PROJECT="active-project-id"
+  export GOOGLE_CLOUD_LOCATION="global"
+  export GOOGLE_GENAI_USE_VERTEXAI="true"
+  export GOOGLE_GENAI_USE_ENTERPRISE="true"
   ```
-- **Run Agent Health Doctor:** Runs a diagnostic scan verifying physical ADC file paths, token expiry, network reachability, and detecting any conflicting environment variables (`GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_AUTH_ACCESS_TOKEN`). The full report is copied to your clipboard — a nine-field diagnostic doesn't fit in a notification banner.
+  `GOOGLE_APPLICATION_CREDENTIALS` is only included when your ADC file is somewhere other than gcloud's default: pointing it at the default changes nothing for the SDKs, and a set variable shadows any later `gcloud auth application-default login`.
+- **Run Agent Health Doctor:** Runs a diagnostic scan verifying physical ADC file paths, token expiry, network reachability, the ADC credential type and quota project, gcloud service-account impersonation (`CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT`), and any conflicting environment variables (`GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_AUTH_ACCESS_TOKEN`). The full report is copied to your clipboard; it doesn't fit in a notification banner.
+- **Sync ADC Quota Project to Active Project:** `gcloud config set project` moves the CLI, but Application Default Credentials keep billing and quota-checking against the quota project they were created with, which is a common cause of Vertex AI 403s and of charges landing on the wrong project. The menu item shows whether ADC is in sync and fixes it with `gcloud auth application-default set-quota-project`. Turn on **Auto-Sync ADC Quota on Project Switch** to do this every time you pick a project from Switch Project (off by default, because it needs `serviceusage.services.use` on the target project).
 - **Switch SDK Profile / Config:** Submenu to list and activate named `gcloud` configuration profiles (`default`, `staging`, `production`).
 - **Billing & Spend Snapshot:** Real-time visibility into project billing account linkage and status, with automatic fallback when missing billing IAM permissions.
 - **Auto-Renew Tokens:** Toggleable background watcher that performs a real non-interactive refresh (via `gcloud config config-helper --min-expiry`) when fewer than 10 minutes remain. If the refresh does not extend the token, the underlying session has expired and G-Spot says so rather than reporting a success it didn't achieve.
@@ -68,6 +72,18 @@ To keep the primary tray menu lightweight and clutter-free, pro-developer utilit
 
 > **Note:** The app is not notarized, so macOS blocks the first launch. On macOS 15 and later, open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to the G-Spot message.
 
+
+### As a Python package (`gspot` command)
+
+Requires **Python 3.9+**. Installs the `gspot` command, which runs the tray with no
+arguments and the headless commands below with flags:
+
+```bash
+pipx install git+https://github.com/Somnora/GSPOT.git
+gspot --status
+```
+
+`pip install .` from a checkout works the same way.
 
 ### From Source (All Platforms)
 
@@ -108,8 +124,10 @@ bash scripts/build_dmg.sh         # Output: dist/G-Spot-1.0.1.dmg
 
 ### Command Line Options
 
+`gspot` and `python main.py` take the same flags.
+
 ```bash
-python main.py --help
+gspot --help
 # Options:
 #   -i, --interval SECONDS   Polling check interval in seconds (default: 300 / 5 minutes)
 #   --debug                  Enable verbose debug logging
@@ -118,18 +136,23 @@ python main.py --help
 # Headless mode (no tray, no display required):
 #   --status                 Print current status and exit 0
 #   --json                   With --status, print JSON instead of one line
-#   --check                  Exit 0 if at least --min-minutes remain, else 1
+#   --check                  Exit 0 if user credentials and ADC are valid and at least
+#                            --min-minutes remain, else 1
 #   --renew                  Force a non-interactive refresh; exit 0 on success
+#   --env                    Print agent env vars for the active project
+#   --shell SHELL            With --env: posix, fish, powershell or dotenv
+#                            (default: powershell on Windows, posix elsewhere)
 #   --min-minutes N          Minutes required (--check: 30, --renew: 55)
+#   --allow-partial          With --check/--renew, accept user-only or ADC-only auth
 ```
 
 ---
 
 ## Headless / CI Usage
 
-`--status`, `--check` and `--renew` run without a tray and without a display. They
-never import `pystray`, so they work over SSH, in a container, or in CI where
-importing a GUI toolkit would raise.
+`--status`, `--check`, `--renew` and `--env` run without a tray and without a
+display. They never import `pystray`, so they work over SSH, in a container, or in
+CI where importing a GUI toolkit would raise.
 
 ### Preflight gate
 
@@ -137,20 +160,62 @@ The failure this tool exists to prevent is starting a long agent run on a token
 that dies halfway through. Gate the run instead of being notified about it:
 
 ```bash
-python main.py --check --min-minutes 30 || python main.py --renew
+gspot --check --min-minutes 30 || gspot --renew
 ```
 
 Exit 0 means you have at least 30 minutes and can safely start. Exit 1 means the
 credential could not be brought up to that mark and only an interactive
-`gcloud auth login` will help.
+`gcloud auth login` (or `gcloud auth application-default login`) will help.
 
+### Claude Code SessionStart hook
+
+Run the same gate whenever a Claude Code session starts, so the agent begins on a
+freshly refreshed credential. Add this to `~/.claude/settings.json` (or a
+project's `.claude/settings.json`); `gspot` must be on `PATH`, for example via the
+`pipx` install above:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "gspot --check --min-minutes 20 || gspot --renew"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+A hook can't stop the session from starting. What it buys you is a refresh before
+the agent's first Google Cloud call, plus a one-line `ok: ~48m left` or
+`renewed: ~59m remaining` on stdout that tells the agent how much time it has.
+When both commands fail, the reason (for example `no valid credentials; run
+'gcloud auth login'`) is on stderr.
+
+### Agent environment
+
+```bash
+eval "$(gspot --env)"                          # bash / zsh
+gspot --env --shell fish | source              # fish
+gspot --env --shell powershell | Invoke-Expression   # PowerShell
+gspot --env --shell dotenv > .env.gcp          # KEY=VALUE for dotenv loaders
+```
+
+`--env` reads the active project from local gcloud config, without an auth check or
+any network call. With no active project it prints nothing and exits 1, so an
+`eval` can't blank out variables you already had set.
 ### Status
 
 ```bash
-$ python main.py --status
+$ gspot --status
 GREEN | you@example.com | my-project | ~42m left | user=ok adc=ok
 
-$ python main.py --status --json
+$ gspot --status --json
 {
   "state": "green",
   "account": "you@example.com",
@@ -158,7 +223,8 @@ $ python main.py --status --json
   "token_expiry_minutes": 42,
   "adc_valid": true,
   "user_valid": true,
-  "network_reachable": true
+  "network_reachable": true,
+  "adc_quota_project": "my-project"
 }
 ```
 
@@ -169,17 +235,23 @@ pipe straight into `jq`. `--status` always exits 0 — it reports, it does not g
 `network_reachable` is only actively probed when every auth check has already
 failed, so `true` means "not proven unreachable" rather than "just pinged".
 
+`adc_quota_project` is the project ADC calls are billed and quota-checked
+against, or `null` when the ADC file sets none. Keys are only ever added to this
+object, never renamed or removed.
+
 ### Exit codes
 
 | Command | 0 | 1 |
 | --- | --- | --- |
 | `--status` | always | — |
-| `--check` | at least `--min-minutes` remain | too little time, expired, offline, unknown expiry, or no gcloud |
-| `--renew` | refreshed, or already above `--min-minutes` | refresh could not extend the credential |
+| `--check` | both credentials valid and at least `--min-minutes` remain | too little time, expired, partial auth, offline, unknown expiry, or no gcloud |
+| `--renew` | credential ends with at least `--min-minutes` and ADC is valid | refresh could not reach `--min-minutes`, ADC invalid, or no gcloud |
+| `--env` | printed the variables | no active project, or no gcloud |
 
 `--check` fails closed: anything it cannot positively verify is a failure, since
-a false pass costs you a dead agent run. Partial auth (one of user/ADC missing)
-still exits 0 if there is enough time, but prints a warning to stderr.
+a false pass costs you a dead agent run. That includes partial auth: user
+credentials without ADC (or the reverse) exits 1 and names the missing login
+command. Pass `--allow-partial` to accept it with a warning on stderr instead.
 
 `--renew` exits 0 when the token was already comfortable and gcloud declined to
 refresh it — that is the normal case in the one-liner above, not an error.

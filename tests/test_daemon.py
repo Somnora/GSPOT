@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import main
+from gspot import cli
 from gspot.config import AuthState, GSpotStatus
 from gspot.instance_lock import SingleInstanceLock, read_holder_pid
 from tests.test_polling import make_app
@@ -41,10 +41,10 @@ class TestWindowsConsoleAttach(unittest.TestCase):
             order.append("parse")
             raise SystemExit(0)
 
-        with patch.object(main, "_attach_console_on_windows", side_effect=lambda: order.append("attach")), \
-             patch.object(main, "parse_args", side_effect=fake_parse):
+        with patch.object(cli, "_attach_console_on_windows", side_effect=lambda: order.append("attach")), \
+             patch.object(cli, "parse_args", side_effect=fake_parse):
             with self.assertRaises(SystemExit):
-                main.main(argv)
+                cli.main(argv)
         return order
 
     def test_cli_flags_attach_before_parsing(self):
@@ -56,15 +56,15 @@ class TestWindowsConsoleAttach(unittest.TestCase):
         self.assertEqual(self._order(["--debug", "--interval", "60"]), ["parse"])
 
     def test_wants_console(self):
-        self.assertTrue(main.wants_console(["--check", "--min-minutes", "20"]))
-        self.assertFalse(main.wants_console(["--interval", "60"]))
+        self.assertTrue(cli.wants_console(["--check", "--min-minutes", "20"]))
+        self.assertFalse(cli.wants_console(["--interval", "60"]))
 
 
 class TestLogRotation(unittest.TestCase):
 
     def test_tray_log_rotates(self):
         with tempfile.TemporaryDirectory() as tmp:
-            handler = main.make_log_file_handler(os.path.join(tmp, "gspot.log"))
+            handler = cli.make_log_file_handler(os.path.join(tmp, "gspot.log"))
             try:
                 self.assertIsInstance(handler, logging.handlers.RotatingFileHandler)
                 self.assertEqual(handler.maxBytes, 2_000_000)
@@ -132,8 +132,8 @@ class TestTrayStartup(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         for target, kwargs in (
-            ("main.get_config_dir", {"return_value": self._tmp.name}),
-            ("main._configure_tray_logging", {}),
+            ("gspot.cli.get_config_dir", {"return_value": self._tmp.name}),
+            ("gspot.cli._configure_tray_logging", {}),
         ):
             p = patch(target, **kwargs)
             p.start()
@@ -146,8 +146,8 @@ class TestTrayStartup(unittest.TestCase):
         self.addCleanup(holder.release)
 
         with patch("gspot.app.GSpotApp") as app_cls, \
-             self.assertLogs("gspot.main", level="WARNING") as logs:
-            code = main.run_tray(self.args)
+             self.assertLogs("gspot.cli", level="WARNING") as logs:
+            code = cli.run_tray(self.args)
 
         self.assertEqual(code, 0)
         app_cls.assert_not_called()
@@ -164,7 +164,7 @@ class TestTrayStartup(unittest.TestCase):
 
         with patch("gspot.app.GSpotApp") as app_cls:
             app_cls.return_value = MagicMock(check_interval=300, run=fake_run)
-            self.assertEqual(main.run_tray(self.args), 0)
+            self.assertEqual(cli.run_tray(self.args), 0)
 
         self.assertFalse(seen["second_acquire"])
         after = SingleInstanceLock(os.path.join(self._tmp.name, "gspot.lock"))
@@ -172,10 +172,10 @@ class TestTrayStartup(unittest.TestCase):
         after.release()
 
     def test_headless_commands_never_take_the_lock(self):
-        with patch.object(main, "SingleInstanceLock") as lock_cls, \
+        with patch.object(cli, "SingleInstanceLock") as lock_cls, \
              patch("gspot.headless.cmd_status", return_value=0):
             with self.assertRaises(SystemExit) as exit_info:
-                main.main(["--status"])
+                cli.main(["--status"])
         self.assertEqual(exit_info.exception.code, 0)
         lock_cls.assert_not_called()
 

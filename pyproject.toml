@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gspot"
+dynamic = ["version"]
+description = "Menu bar / tray monitor for Google Cloud SDK auth, the active project and billing, with headless checks for AI agents"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = [
+    "pystray>=0.19.5",
+    "Pillow>=10.0.0",
+    "plyer>=2.1.0",
+]
+classifiers = [
+    "Environment :: MacOS X",
+    "Environment :: Win32 (MS Windows)",
+    "Environment :: X11 Applications",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development",
+    "Topic :: System :: Monitoring",
+]
+
+[project.urls]
+Homepage = "https://github.com/Somnora/GSPOT"
+Releases = "https://github.com/Somnora/GSPOT/releases"
+
+[project.scripts]
+gspot = "gspot.cli:main"
+
+[tool.setuptools]
+packages = ["gspot"]
+
+[tool.setuptools.dynamic]
+version = { attr = "gspot.__version__" }

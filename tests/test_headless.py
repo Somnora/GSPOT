@@ -233,15 +233,14 @@ class TestRenewExitCodes(unittest.TestCase):
 
 
 class TestAllowPartialFlag(unittest.TestCase):
-    """main.py wires --allow-partial through to both gates."""
+    """The CLI wires --allow-partial through to both gates."""
 
     def _dispatch(self, argv):
-        import main
-        with patch.object(sys, "argv", ["gspot"] + argv):
-            args = main.parse_args()
+        from gspot import cli
+        args = cli.parse_args(argv)
         with patch("gspot.headless.cmd_check", return_value=EXIT_OK) as check, \
              patch("gspot.headless.cmd_renew", return_value=EXIT_OK) as renew:
-            main.run_headless(args)
+            cli.run_headless(args)
         return check, renew
 
     def test_check_is_strict_by_default(self):
@@ -331,18 +330,18 @@ class TestStatusOutput(unittest.TestCase):
     def test_json_has_exactly_the_documented_keys(self):
         _, out = self._status(make_status(), as_json=True)
         payload = json.loads(out)
-        self.assertEqual(
-            set(payload),
-            {
-                "state",
-                "account",
-                "project",
-                "token_expiry_minutes",
-                "adc_valid",
-                "user_valid",
-                "network_reachable",
-            },
-        )
+        original = {
+            "state",
+            "account",
+            "project",
+            "token_expiry_minutes",
+            "adc_valid",
+            "user_valid",
+            "network_reachable",
+        }
+        # Keys are only ever added, never renamed or removed.
+        additive = {"adc_quota_project"}
+        self.assertEqual(set(payload), original | additive)
 
     def test_json_values(self):
         _, out = self._status(

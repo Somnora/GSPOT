@@ -30,12 +30,14 @@ from gspot.config import (
 )
 from gspot.gcloud import (
     activate_configuration,
+    default_export_shell,
     fetch_full_status,
     generate_agent_env_export,
     renew_credentials,
     run_agent_health_doctor,
     set_active_account,
     set_active_project,
+    set_adc_quota_project,
 )
 from gspot.icons import get_tray_icon
 from gspot.notifications import NotificationManager
@@ -309,6 +311,9 @@ class GSpotApp:
             MenuItem("Run Agent Health Doctor", self._on_run_health_doctor)
         )
 
+        # 7b'. Sync ADC's quota project to the active project
+        dev_tools_items.append(self._build_quota_sync_item())
+
         # 7c. Switch SDK Profile / Config Submenu
         config_sub_items = []
         if self.status.configurations:
@@ -382,6 +387,16 @@ class GSpotApp:
             MenuItem(popup_label, self._on_toggle_popup_alerts)
         )
 
+        # 7i'. Auto-sync ADC quota project when switching projects
+        auto_sync_label = (
+            "Auto-Sync ADC Quota on Project Switch: [ON]"
+            if self.settings.auto_sync_adc_quota_project
+            else "Auto-Sync ADC Quota on Project Switch: [OFF]"
+        )
+        dev_tools_items.append(
+            MenuItem(auto_sync_label, self._on_toggle_auto_sync_quota)
+        )
+
         # 7j. Test Popup Alert Action
         dev_tools_items.append(
             MenuItem("Test Auth Loss Popup Now", self._on_test_popup)
@@ -405,6 +420,29 @@ class GSpotApp:
         )
 
         return Menu(*items)
+
+    def _build_quota_sync_item(self) -> MenuItem:
+        """
+        The "Sync ADC Quota Project" action, labelled with the current state.
+
+        Disabled when there is no project to sync to, no ADC file, or the ADC
+        is a service account key (set-quota-project only edits user ADC).
+        """
+        status = self.status
+        label = "Sync ADC Quota Project to Active Project"
+        if status.adc_quota_drift:
+            label += f" (currently {status.adc_quota_project})"
+        elif status.adc_quota_project and status.adc_quota_project == status.valid_project_id:
+            label += " (in sync)"
+        elif status.adc_file_exists and not status.adc_quota_project:
+            label += " (not set)"
+
+        enabled = (
+            status.valid_project_id is not None
+            and status.adc_file_exists
+            and status.adc_credential_type != "service_account"
+        )
+        return MenuItem(label, self._on_sync_adc_quota_project, enabled=enabled)
 
     def _build_quick_links_items(self) -> list:
         """Constructs items for the GCP Quick Links submenu."""
@@ -551,6 +589,10 @@ class GSpotApp:
             self.settings.notifications_enabled,
             self.settings.popup_alerts_enabled,
             tuple(self.settings.quick_links),
+            s.adc_quota_project,
+            s.adc_credential_type,
+            s.adc_file_exists,
+            self.settings.auto_sync_adc_quota_project,
             self._is_checking,
         )
 
@@ -777,7 +819,20 @@ class GSpotApp:
         def task():
             success, msg = set_active_project(project_id)
             logger.info("Set project: %s (Success=%s)", msg, success)
-            if success:
+            with self._lock:
+                auto_sync = self.settings.auto_sync_adc_quota_project
+            if success and auto_sync:
+                synced, sync_msg = set_adc_quota_project(project_id)
+                logger.info("Auto-sync ADC quota project: %s (Success=%s)", sync_msg, synced)
+                detail = (
+                    "ADC quota project synced too."
+                    if synced else f"ADC quota sync failed: {_short_error(sync_msg)}"
+                )
+                self.notifier.send_notification(
+                    "G-Spot: Project Switched",
+                    f"Active project set to: {project_id}. {detail}",
+                )
+            elif success:
                 self.notifier.send_notification(
                     "G-Spot: Project Switched",
                     f"Active project set to: {project_id}"
@@ -829,14 +884,60 @@ class GSpotApp:
 
         threading.Thread(target=task, daemon=True).start()
 
+    def _on_sync_adc_quota_project(self, icon=None, item=None) -> None:
+        """Points ADC's quota project at the active project, in the background."""
+        with self._lock:
+            project = self.status.valid_project_id
+        if not project:
+            self.notifier.send_notification(
+                "G-Spot: No Active Project",
+                "Pick a project first; ADC's quota project is synced to the active one.",
+            )
+            return
+
+        def task():
+            success, msg = set_adc_quota_project(project)
+            logger.info("Sync ADC quota project: %s (Success=%s)", msg, success)
+            if success:
+                self.notifier.send_notification(
+                    "G-Spot: ADC Quota Project Synced",
+                    f"ADC calls now bill and quota-check against {project}.",
+                )
+            else:
+                self.notifier.send_notification(
+                    "G-Spot: ADC Quota Sync Failed",
+                    f"Could not set the ADC quota project to {project}: {_short_error(msg)}",
+                )
+            self.trigger_refresh()
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _on_toggle_auto_sync_quota(self, icon, item) -> None:
+        """Toggles syncing ADC's quota project on every Switch Project."""
+        with self._lock:
+            self.settings.auto_sync_adc_quota_project = not self.settings.auto_sync_adc_quota_project
+            enabled = self.settings.auto_sync_adc_quota_project
+            saved = self.settings.save()
+        status_str = "Enabled" if enabled else "Disabled"
+        suffix = "" if saved else " (could not save preference)"
+        self.notifier.send_notification(
+            "G-Spot: ADC Quota Auto-Sync Updated",
+            f"Syncing the ADC quota project on project switch is now {status_str}.{suffix}",
+        )
+        self._update_ui()
+
     def _on_copy_agent_env(self, icon, item) -> None:
-        """Generates and copies shell export environment variables to clipboard."""
-        env_text = generate_agent_env_export(self.status.active_project, self.status.adc_file_path)
+        """Copies the agent env vars, in this OS's shell syntax, to the clipboard."""
+        shell = default_export_shell()
+        env_text = generate_agent_env_export(
+            self.status.active_project, self.status.adc_file_path, shell=shell
+        )
         success = copy_to_clipboard(env_text)
         if success:
+            syntax = "PowerShell" if shell == "powershell" else "Shell"
             self.notifier.send_notification(
                 "G-Spot: Agent Env Copied",
-                f"Export vars for project '{self.status.active_project}' copied to clipboard."
+                f"{syntax} env vars for project '{self.status.active_project}' copied to clipboard."
             )
         else:
             self.notifier.send_notification(
@@ -863,9 +964,14 @@ class GSpotApp:
         report = "\n".join(lines)
         logger.info("Health doctor report:\n%s", report)
 
+        quota_warning = (
+            "ADC quota project does not match the active project!\n"
+            if self.status.adc_quota_drift else ""
+        )
         if copy_to_clipboard(report):
             message = (
                 f"ADC: {doctor_res['adc_auth']} ({doctor_res['token_expiry']})\n"
+                f"{quota_warning}"
                 "Full report copied to clipboard."
             )
         else:

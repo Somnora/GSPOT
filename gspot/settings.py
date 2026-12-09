@@ -53,6 +53,8 @@ class Settings:
     check_interval_seconds: int = DEFAULT_CHECK_INTERVAL_SECONDS
     auto_renew_threshold_minutes: int = DEFAULT_AUTO_RENEW_THRESHOLD_MINUTES
     quick_links: List[str] = field(default_factory=lambda: list(DEFAULT_QUICK_LINKS))
+    # Also point ADC's quota project at a project picked from Switch Project.
+    auto_sync_adc_quota_project: bool = False
 
     @classmethod
     def load(cls) -> "Settings":
@@ -91,6 +93,7 @@ class Settings:
         self.auto_renew_enabled = bool(self.auto_renew_enabled)
         self.notifications_enabled = bool(self.notifications_enabled)
         self.popup_alerts_enabled = bool(self.popup_alerts_enabled)
+        self.auto_sync_adc_quota_project = bool(self.auto_sync_adc_quota_project)
 
         try:
             interval = int(self.check_interval_seconds)
