@@ -22,8 +22,11 @@ jobs:
         os: [macos-latest, ubuntu-latest, windows-latest]
         python-version: ['3.12']
         include:
-          # The oldest Python pyproject.toml claims to support.
-          - os: ubuntu-latest
+          # The oldest Python pyproject.toml claims to support. Pinned to
+          # 24.04 because actions/python-versions publishes no 3.9 build for
+          # Ubuntu 26.04 (today's ubuntu-latest). When 24.04 runners are
+          # retired, raise requires-python rather than drop this job.
+          - os: ubuntu-24.04
             python-version: '3.9'
 
     steps:
