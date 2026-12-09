@@ -6,6 +6,7 @@ allowed to be rebuilt underneath the user.
 """
 
 import os
+import subprocess
 import sys
 import threading
 import unittest
@@ -102,6 +103,64 @@ class TestSlowCallCache(unittest.TestCase):
         gcloud.invalidate_slow_cache()
         gcloud.fetch_full_status()
         self.assertEqual(self.mocks["list_configurations"].call_count, 2)
+
+    def _sign_out(self):
+        self.mocks["check_user_auth"].return_value = (False, None)
+        self.mocks["check_adc_auth"].return_value = (False, None)
+
+    def _sign_in(self):
+        self.mocks["check_user_auth"].return_value = (True, "tok")
+        self.mocks["check_adc_auth"].return_value = (True, "tok")
+
+    def test_signing_in_refreshes_the_cache_on_the_next_poll(self):
+        # Regression: the key ignored auth, so the "Auth required" placeholder
+        # read while signed out was served for five more polls after login.
+        self._sign_out()
+        with patch.object(gcloud, "is_network_reachable", return_value=True):
+            signed_out = gcloud.fetch_full_status()
+        self.assertEqual(signed_out.billing_info, "Auth required")
+        self.assertEqual(signed_out.recent_projects, [])
+
+        self._sign_in()
+        signed_in = gcloud.fetch_full_status()
+        self.assertEqual(signed_in.billing_info, "Active")
+        self.assertEqual(signed_in.recent_projects, [("proj-a", "A")])
+        self.assertEqual(self.mocks["list_recent_projects"].call_count, 1)
+
+    def test_configurations_are_listed_while_signed_out(self):
+        # An expired profile is exactly when you need to switch profiles.
+        self._sign_out()
+        self.mocks["list_configurations"].return_value = [("default", False), ("work", True)]
+        with patch.object(gcloud, "is_network_reachable", return_value=True):
+            status = gcloud.fetch_full_status()
+
+        self.mocks["list_configurations"].assert_called_once_with()
+        self.assertEqual(status.configurations, [("default", False), ("work", True)])
+        self.mocks["list_recent_projects"].assert_not_called()
+        self.mocks["get_billing_snapshot"].assert_not_called()
+
+    def test_transient_billing_error_is_retried_next_poll(self):
+        self.mocks["get_billing_snapshot"].return_value = gcloud.BILLING_STATUS_UNAVAILABLE
+        first = gcloud.fetch_full_status()
+        self.assertEqual(first.billing_info, gcloud.BILLING_STATUS_UNAVAILABLE)
+
+        self.mocks["get_billing_snapshot"].return_value = "Active"
+        second = gcloud.fetch_full_status()
+        self.assertEqual(second.billing_info, "Active")
+        self.assertEqual(self.mocks["get_billing_snapshot"].call_count, 2)
+        # Only billing is retried; the rest stays cached.
+        self.assertEqual(self.mocks["list_recent_projects"].call_count, 1)
+        self.assertEqual(self.mocks["list_configurations"].call_count, 1)
+
+        # Once it succeeds it is cached like everything else.
+        gcloud.fetch_full_status()
+        self.assertEqual(self.mocks["get_billing_snapshot"].call_count, 2)
+
+    def test_definitive_billing_answers_are_cached(self):
+        self.mocks["get_billing_snapshot"].return_value = "Access Restricted (No IAM)"
+        for _ in range(3):
+            gcloud.fetch_full_status()
+        self.assertEqual(self.mocks["get_billing_snapshot"].call_count, 1)
 
 
 def make_app(**status_kwargs):
@@ -235,17 +294,40 @@ class TestMenuRebuildGuard(unittest.TestCase):
             app._update_ui()
         build.assert_called_once()
 
-    def test_icon_and_tooltip_update_even_without_a_rebuild(self):
+    def test_unchanged_status_does_not_reassign_icon_or_tooltip(self):
+        # Assigning icon.icon re-encodes the image and pushes it to the status
+        # item; doing that every poll for an unchanged state is pure churn.
         app = make_app()
         app.status = self._status()
         app._update_ui()
-        app.icon.reset_mock()
 
+        app.icon = RecordingIcon()
         app.status = self._status()
         app._update_ui()
-        # icon/title are cheap and always refreshed; only the menu is guarded.
-        self.assertIsNotNone(app.icon.icon)
-        self.assertIsNotNone(app.icon.title)
+        self.assertEqual(app.icon.writes, [])
+
+    def test_state_change_reassigns_icon_and_tooltip(self):
+        app = make_app()
+        app.status = self._status()
+        app._update_ui()
+
+        app.icon = RecordingIcon()
+        app.status = self._status(state=AuthState.RED, user_auth_valid=False, adc_auth_valid=False)
+        app._update_ui()
+        self.assertIn("icon", app.icon.writes)
+        self.assertIn("title", app.icon.writes)
+        self.assertEqual(app.icon.values["title"], app.status.tooltip)
+
+    def test_tooltip_only_change_does_not_reassign_icon(self):
+        app = make_app()
+        app.status = self._status()
+        app._update_ui()
+
+        app.icon = RecordingIcon()
+        app.status = self._status(active_project="proj-b")
+        app._update_ui()
+        self.assertIn("title", app.icon.writes)
+        self.assertNotIn("icon", app.icon.writes)
 
     def test_checking_flag_rebuilds_so_refresh_label_updates(self):
         app = make_app()
@@ -256,6 +338,116 @@ class TestMenuRebuildGuard(unittest.TestCase):
         with patch.object(app, "_build_menu", wraps=app._build_menu) as build:
             app._update_ui()
         build.assert_called_once()
+
+    def _poll(self, app, show_progress):
+        with patch("gspot.app.fetch_full_status", return_value=self._status()), \
+             patch.object(app.notifier, "handle_state_transition"), \
+             patch.object(app, "_maybe_auto_renew"), \
+             patch.object(app, "_build_menu", wraps=app._build_menu) as build:
+            app._run_check(show_progress=show_progress)
+        return build
+
+    def test_background_poll_with_unchanged_status_does_not_rebuild(self):
+        # Regression: every poll flipped _is_checking True then False, and the
+        # flag is in the menu signature, so the menu was rebuilt twice per poll
+        # even when nothing changed - dismissing it if it was open.
+        app = make_app()
+        app.status = self._status()
+        app._update_ui()
+
+        build = self._poll(app, show_progress=False)
+        build.assert_not_called()
+        self.assertFalse(app._is_checking)
+
+    def test_user_triggered_poll_shows_checking_then_clears_it(self):
+        app = make_app()
+        app.status = self._status()
+        app._update_ui()
+
+        build = self._poll(app, show_progress=True)
+        self.assertEqual(build.call_count, 2)
+        self.assertFalse(app._is_checking)
+
+    def _run_worker(self, wait_results):
+        app = make_app()
+        results = list(wait_results)
+
+        def fake_wait():
+            if not results:
+                app._stop_event.set()
+                return False, False
+            return results.pop(0)
+
+        with patch.object(app, "_wait_for_next_poll", side_effect=fake_wait), \
+             patch.object(app, "_run_check") as run_check:
+            app._worker_loop()
+        return run_check.call_args_list
+
+    def test_worker_only_shows_progress_for_user_refreshes(self):
+        calls = self._run_worker([(False, False), (False, True), (True, False)])
+        # startup, timer poll, wake-from-suspend, user refresh
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(calls[0].kwargs, {"force_slow_refresh": True})
+        self.assertEqual(calls[1].kwargs, {"force_slow_refresh": False, "show_progress": False})
+        self.assertEqual(calls[2].kwargs, {"force_slow_refresh": True, "show_progress": False})
+        self.assertEqual(calls[3].kwargs, {"force_slow_refresh": True, "show_progress": True})
+
+
+class RecordingIcon:
+    """Stands in for pystray.Icon and records which attributes were assigned."""
+
+    def __init__(self):
+        object.__setattr__(self, "writes", [])
+        object.__setattr__(self, "values", {})
+
+    def __setattr__(self, name, value):
+        self.writes.append(name)
+        self.values[name] = value
+        object.__setattr__(self, name, value)
+
+
+class TestIconCache(unittest.TestCase):
+
+    def test_each_state_is_rendered_once(self):
+        from gspot import icons
+        icons.get_tray_icon.cache_clear()
+        self.addCleanup(icons.get_tray_icon.cache_clear)
+        with patch.object(icons, "create_tray_icon", wraps=icons.create_tray_icon) as render:
+            first = icons.get_tray_icon(AuthState.GREEN)
+            second = icons.get_tray_icon(AuthState.GREEN)
+            icons.get_tray_icon(AuthState.RED)
+        self.assertIs(first, second)
+        self.assertEqual(render.call_count, 2)
+
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@unittest.skipUnless(sys.platform == "darwin", "the Retina patch only applies on macOS")
+class TestRetinaPatch(unittest.TestCase):
+    """The pystray patch must not happen as an import side effect, and only once."""
+
+    def test_patch_is_applied_by_the_app_not_by_import_and_only_once(self):
+        code = (
+            "import pystray._darwin as d\n"
+            "original = d.Icon._assert_image\n"
+            "import gspot.app as app\n"
+            "print('after import:', d.Icon._assert_image is original)\n"
+            "app._patch_pystray_retina()\n"
+            "first = d.Icon._assert_image\n"
+            "app._patch_pystray_retina()\n"
+            "print('patched:', first is not original)\n"
+            "print('idempotent:', d.Icon._assert_image is first)\n"
+        )
+        env = dict(os.environ, PYTHONPATH=REPO_ROOT)
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True, text=True, env=env, cwd=REPO_ROOT, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("after import: True", proc.stdout)
+        self.assertIn("patched: True", proc.stdout)
+        self.assertIn("idempotent: True", proc.stdout)
 
 
 class TestTerminalQuoting(unittest.TestCase):

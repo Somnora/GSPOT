@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 from gspot.config import (
     AuthState,
@@ -21,6 +21,7 @@ from gspot.config import (
     SLOW_CALL_REFRESH_EVERY_N_POLLS,
     GSpotStatus,
     SUBPROCESS_TIMEOUT_SECONDS,
+    normalize_project_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -196,15 +197,30 @@ def _get_adc_file_expiry_minutes() -> Optional[int]:
     return _parse_expiry_to_minutes(adc_data.get("token_expiry", ""))
 
 
+class RenewalResult(NamedTuple):
+    """Outcome of renew_credentials."""
+
+    # True only when the user credential was refreshed AND ADC is usable
+    # afterwards - the state in which an agent run will actually work.
+    renewed: bool
+    # Minutes left on the user credential afterwards, or None if unknown.
+    minutes_after: Optional[int]
+    # The user credential was extended (or, with no reading beforehand, now
+    # has at least the requested threshold left).
+    user_renewed: bool = False
+    # ADC produced a token, which also refreshes it when it was near expiry.
+    adc_ok: bool = False
+
+
 def renew_credentials(
     threshold_minutes: int = DEFAULT_AUTO_RENEW_THRESHOLD_MINUTES,
-) -> Tuple[bool, Optional[int]]:
+) -> RenewalResult:
     """
     Forces a non-interactive refresh of both the user credential and ADC.
 
-    Returns (renewed, minutes_remaining_after). This only works while the
-    underlying refresh token and session are still alive; once the Workspace
-    session length is exceeded, nothing short of an interactive login helps.
+    This only works while the underlying refresh token and session are still
+    alive; once the Workspace session length is exceeded, nothing short of an
+    interactive login helps.
     """
     minutes_before = get_credential_expiry_minutes()
 
@@ -214,21 +230,39 @@ def renew_credentials(
     # ADC has no config-helper equivalent, but printing the token refreshes it.
     adc_ok, _ = check_adc_auth()
 
-    renewed = minutes_after is not None and (
-        minutes_before is None or minutes_after > minutes_before
-    )
+    if minutes_after is None:
+        user_renewed = False
+    elif minutes_before is None:
+        # Nothing to compare against, so the only honest claim is "it now has
+        # what was asked for" - not "it moved".
+        user_renewed = minutes_after >= threshold_minutes
+    else:
+        user_renewed = minutes_after > minutes_before
+
+    renewed = user_renewed and adc_ok
     if renewed:
         logger.info(
-            "Renewed credentials: %sm -> %sm remaining (ADC ok=%s)",
-            minutes_before, minutes_after, adc_ok,
+            "Renewed credentials: %sm -> %sm remaining, ADC ok",
+            minutes_before, minutes_after,
+        )
+    elif user_renewed:
+        logger.info(
+            "Renewed the user credential (%sm -> %sm) but ADC could not be "
+            "refreshed; an ADC login is needed.",
+            minutes_before, minutes_after,
         )
     else:
         logger.info(
-            "Renewal did not extend the token (%sm -> %sm). "
+            "Renewal did not extend the token (%sm -> %sm, ADC ok=%s). "
             "The session itself has probably expired.",
-            minutes_before, minutes_after,
+            minutes_before, minutes_after, adc_ok,
         )
-    return renewed, minutes_after
+    return RenewalResult(
+        renewed=renewed,
+        minutes_after=minutes_after,
+        user_renewed=user_renewed,
+        adc_ok=adc_ok,
+    )
 
 
 def get_active_project() -> str:
@@ -417,7 +451,7 @@ def generate_agent_env_export(
     true values are "true" and "1".
     """
     resolved_adc = adc_path or get_effective_adc_path()
-    resolved_proj = project_id if (project_id and not project_id.startswith("None")) else ""
+    resolved_proj = normalize_project_id(project_id) or ""
     return (
         f'export GOOGLE_CLOUD_PROJECT="{resolved_proj}"\n'
         f'export CLOUDSDK_CORE_PROJECT="{resolved_proj}"\n'
@@ -429,12 +463,18 @@ def generate_agent_env_export(
     )
 
 
+# Returned when billing could not be read for a reason that may clear up by
+# itself (timeout, API hiccup). Unlike the other results it is never cached.
+BILLING_STATUS_UNAVAILABLE = "Status Unavailable"
+
+
 def get_billing_snapshot(project_id: str) -> str:
     """
     Fetches billing snapshot for the given project.
     Gracefully handles missing IAM permissions or disabled billing.
     """
-    if not project_id or project_id.startswith("None") or project_id == "Searching...":
+    project_id = normalize_project_id(project_id)
+    if not project_id:
         return "No Project Selected"
 
     code, stdout, stderr = run_gcloud_command([
@@ -462,7 +502,7 @@ def get_billing_snapshot(project_id: str) -> str:
     elif "not found" in combined_err or "404" in combined_err:
         return "Project Not Found"
 
-    return "Status Unavailable"
+    return BILLING_STATUS_UNAVAILABLE
 
 
 # --- Slow-call cache -------------------------------------------------------
@@ -471,11 +511,12 @@ def get_billing_snapshot(project_id: str) -> str:
 # billing are network round-trips that get slow on accounts with many projects,
 # and they describe things that essentially never change between polls, so they
 # are refreshed every Nth poll instead of every one. Switching project or
-# account changes what they mean, so the cache is keyed on both.
+# account changes what they mean, and so does signing in: values read while
+# unauthenticated are placeholders, so the cache is keyed on all three.
 
 _slow_cache_lock = threading.Lock()
 _slow_cache: Dict[str, object] = {}
-_slow_cache_key: Optional[Tuple[str, str]] = None
+_slow_cache_key: Optional[Tuple[str, str, bool]] = None
 _slow_cache_polls = 0
 
 
@@ -497,12 +538,13 @@ def _fetch_slow_values(
     """
     Returns (recent_projects, configurations, billing), from cache when fresh.
 
-    Refreshes when forced, when the cache is empty, when the project/account
-    changed, or every SLOW_CALL_REFRESH_EVERY_N_POLLS polls.
+    Refreshes when forced, when the cache is empty, when the project, account
+    or signed-in state changed, or every SLOW_CALL_REFRESH_EVERY_N_POLLS polls.
+    A transient billing failure is not cached, so it is retried next poll.
     """
     global _slow_cache, _slow_cache_key, _slow_cache_polls
 
-    key = (project, account)
+    key = (project, account, authed)
 
     with _slow_cache_lock:
         stale = (
@@ -517,24 +559,34 @@ def _fetch_slow_values(
                 "Using cached slow values (poll %d/%d)",
                 _slow_cache_polls, SLOW_CALL_REFRESH_EVERY_N_POLLS,
             )
-            return (
-                _slow_cache["recent_projects"],
-                _slow_cache["configurations"],
-                _slow_cache["billing"],
-            )
+            cached = dict(_slow_cache)
+
+    if not stale:
+        billing = cached.get("billing")
+        if billing is None:
+            # Last read was transient; retry billing alone, outside the lock.
+            billing = get_billing_snapshot(project) if authed else "Auth required"
+            if billing != BILLING_STATUS_UNAVAILABLE:
+                with _slow_cache_lock:
+                    if _slow_cache_key == key and _slow_cache:
+                        _slow_cache["billing"] = billing
+        return cached["recent_projects"], cached["configurations"], billing
 
     # Run the slow calls outside the lock so a concurrent poll is never blocked
-    # behind a network round-trip.
+    # behind a network round-trip. Configurations are a local file read, and
+    # switching away from an expired profile is exactly what a signed-out user
+    # needs to do, so they are listed regardless of auth.
     recent = list_recent_projects(limit=5) if authed else []
-    configs = list_configurations() if authed else [("default", True)]
+    configs = list_configurations()
     billing = get_billing_snapshot(project) if authed else "Auth required"
 
     with _slow_cache_lock:
         _slow_cache = {
             "recent_projects": recent,
             "configurations": configs,
-            "billing": billing,
         }
+        if billing != BILLING_STATUS_UNAVAILABLE:
+            _slow_cache["billing"] = billing
         _slow_cache_key = key
         _slow_cache_polls = 1
 

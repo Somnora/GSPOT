@@ -13,6 +13,32 @@ import pystray
 from pystray import Menu, MenuItem
 
 from gspot.clipboard import copy_to_clipboard
+from gspot.config import (
+    ACCESS_CONTEXT_MANAGER_SESSION_URL,
+    AuthState,
+    DEFAULT_QUICK_LINKS,
+    GCP_BILLING_URL,
+    GCP_CONSOLE_URL,
+    GCP_QUICK_LINKS,
+    GSpotStatus,
+    SESSION_REAUTH_DOCS_URL,
+    WAKE_DETECT_SLICE_SECONDS,
+    WAKE_JUMP_TOLERANCE_SECONDS,
+    WORKSPACE_SESSION_CONTROL_URL,
+)
+from gspot.gcloud import (
+    activate_configuration,
+    fetch_full_status,
+    generate_agent_env_export,
+    renew_credentials,
+    run_agent_health_doctor,
+    set_active_account,
+    set_active_project,
+)
+from gspot.icons import get_tray_icon
+from gspot.notifications import NotificationManager
+from gspot.settings import Settings, get_config_path
+from gspot.terminal import launch_auth_terminal
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +80,22 @@ def _call_on_main_thread(fn: Callable[[], None]) -> None:
     AppHelper.callAfter(_guarded)
 
 
+_retina_patch_applied = False
+
+
 def _patch_pystray_retina() -> None:
-    """Patches pystray on macOS to preserve full high-DPI Retina resolution."""
+    """
+    Patches pystray on macOS to preserve full high-DPI Retina resolution.
+
+    Called from GSpotApp.__init__ rather than at import, so importing this
+    module has no side effects on pystray. Idempotent: only the first call
+    patches anything.
+    """
+    global _retina_patch_applied
+    if _retina_patch_applied:
+        return
+    _retina_patch_applied = True
+
     if sys.platform != "darwin":
         return
     try:
@@ -91,35 +131,13 @@ def _patch_pystray_retina() -> None:
         logger.debug("macOS Retina patch not applied: %s", e)
 
 
-_patch_pystray_retina()
-from gspot.config import (
-    ACCESS_CONTEXT_MANAGER_SESSION_URL,
-    AuthState,
-    DEFAULT_QUICK_LINKS,
-    GCP_BILLING_URL,
-    GCP_CONSOLE_URL,
-    GCP_QUICK_LINKS,
-    GSpotStatus,
-    SESSION_REAUTH_DOCS_URL,
-    WAKE_DETECT_SLICE_SECONDS,
-    WAKE_JUMP_TOLERANCE_SECONDS,
-    WORKSPACE_SESSION_CONTROL_URL,
-)
-from gspot.gcloud import (
-    activate_configuration,
-    fetch_full_status,
-    generate_agent_env_export,
-    renew_credentials,
-    run_agent_health_doctor,
-    set_active_account,
-    set_active_project,
-)
-from gspot.icons import create_tray_icon
-from gspot.notifications import NotificationManager
-from gspot.settings import Settings, get_config_path
-from gspot.terminal import launch_auth_terminal
-
-logger = logging.getLogger(__name__)
+def _short_error(message: str, limit: int = 200) -> str:
+    """First meaningful line of a gcloud error, trimmed to fit a banner."""
+    for line in (message or "").splitlines():
+        line = line.strip()
+        if line:
+            return line if len(line) <= limit else line[: limit - 3] + "..."
+    return "Unknown error"
 
 
 def _enable_left_click_menu_on_windows():
@@ -184,15 +202,21 @@ class GSpotApp:
 
         # Enable left-click opening the menu on Windows
         _enable_left_click_menu_on_windows()
+        _patch_pystray_retina()
 
         # Initialize pystray Icon with initial searching icon
-        initial_icon = create_tray_icon(AuthState.SEARCHING)
+        initial_icon = get_tray_icon(AuthState.SEARCHING)
         self.icon = pystray.Icon(
             name="gspot",
             icon=initial_icon,
             title=self.status.tooltip,
             menu=self._build_menu(),
         )
+        # What the tray currently shows. Assigning icon.icon re-encodes the PNG
+        # and icon.title touches the status item, so _apply_ui only does
+        # either when the value actually changes.
+        self._shown_state: Optional[AuthState] = AuthState.SEARCHING
+        self._shown_tooltip: Optional[str] = self.status.tooltip
         if hasattr(self.icon, "notify"):
             self.notifier.set_notify_handler(lambda t, m: self.icon.notify(m, t))
 
@@ -377,13 +401,7 @@ class GSpotApp:
     def _build_quick_links_items(self) -> list:
         """Constructs items for the GCP Quick Links submenu."""
         items = []
-        project_id = ""
-        if (
-            self.status.active_project
-            and not self.status.active_project.startswith("Searching")
-            and self.status.active_project != "N/A"
-        ):
-            project_id = self.status.active_project
+        project_id = self.status.valid_project_id
 
         # 1. Pinned Favorites
         active_keys = [k for k in self.settings.quick_links if k in GCP_QUICK_LINKS]
@@ -436,17 +454,19 @@ class GSpotApp:
 
     def _on_toggle_quick_link(self, key: str) -> None:
         """Toggles a quick link on or off and persists preference."""
-        if key in self.settings.quick_links:
-            self.settings.quick_links.remove(key)
-        else:
-            self.settings.quick_links.append(key)
-        self.settings.save()
+        with self._lock:
+            if key in self.settings.quick_links:
+                self.settings.quick_links.remove(key)
+            else:
+                self.settings.quick_links.append(key)
+            self.settings.save()
         self._update_ui()
 
     def _on_reset_quick_links(self, icon=None, item=None) -> None:
         """Resets quick links to default favorites."""
-        self.settings.quick_links = list(DEFAULT_QUICK_LINKS)
-        self.settings.save()
+        with self._lock:
+            self.settings.quick_links = list(DEFAULT_QUICK_LINKS)
+            self.settings.save()
         self._update_ui()
 
     def _build_session_policy_items(self):
@@ -554,8 +574,15 @@ class GSpotApp:
 
         with self._lock:
             try:
-                self.icon.icon = create_tray_icon(self.status.state)
-                self.icon.title = self.status.tooltip
+                state = self.status.state
+                if state != self._shown_state:
+                    self.icon.icon = get_tray_icon(state)
+                    self._shown_state = state
+
+                tooltip = self.status.tooltip
+                if tooltip != self._shown_tooltip:
+                    self.icon.title = tooltip
+                    self._shown_tooltip = tooltip
 
                 signature = self._menu_signature()
                 if signature != self._last_menu_signature:
@@ -564,22 +591,36 @@ class GSpotApp:
             except Exception as e:
                 logger.warning("Error updating tray UI: %s", str(e))
 
-    def _run_check(self, force_slow_refresh: bool = False) -> None:
+    def _run_check(
+        self,
+        force_slow_refresh: bool = False,
+        show_progress: bool = False,
+        allow_auto_renew: bool = True,
+    ) -> None:
         """
         Executes full status check and notifies on degradation.
 
         force_slow_refresh bypasses the project/config/billing cache; it is set
         for user-triggered refreshes, where waiting up to half an hour for a
         just-switched project to show up would be wrong.
+
+        show_progress flips the "Refresh Status (Checking...)" label. Only
+        user-triggered checks do that: the flag is part of the menu signature,
+        so flipping it on every background poll rebuilt the menu twice per
+        poll - dismissing it if the user happened to have it open.
         """
-        with self._lock:
-            self._is_checking = True
-            self._update_ui()
+        if show_progress:
+            with self._lock:
+                self._is_checking = True
+                self._update_ui()
 
         try:
             new_status = fetch_full_status(force_slow_refresh=force_slow_refresh)
-            self.notifier.notifications_enabled = self.settings.notifications_enabled
-            self.notifier.popup_enabled = self.settings.popup_alerts_enabled
+            with self._lock:
+                notifications_enabled = self.settings.notifications_enabled
+                popup_enabled = self.settings.popup_alerts_enabled
+            self.notifier.notifications_enabled = notifications_enabled
+            self.notifier.popup_enabled = popup_enabled
             self.notifier.handle_state_transition(
                 new_status.state,
                 self.previous_state,
@@ -592,7 +633,8 @@ class GSpotApp:
                 self._is_checking = False
                 self._update_ui()
 
-            self._maybe_auto_renew()
+            if allow_auto_renew:
+                self._maybe_auto_renew()
 
         except Exception as e:
             logger.error("Error during background health check: %s", str(e))
@@ -611,32 +653,50 @@ class GSpotApp:
         expired and only an interactive login will help - so say that plainly
         instead of reporting success.
         """
-        threshold = self.settings.auto_renew_threshold_minutes
-        remaining = self.status.token_expiry_minutes
+        # The worker swaps self.status wholesale, so take one consistent reading.
+        with self._lock:
+            enabled = self.settings.auto_renew_enabled
+            threshold = self.settings.auto_renew_threshold_minutes
+            remaining = self.status.token_expiry_minutes
+            state = self.status.state
 
-        if not self.settings.auto_renew_enabled:
+        if not enabled:
             return
         if remaining is None or remaining > threshold:
             return
-        if self.status.state not in (AuthState.GREEN, AuthState.YELLOW):
+        if state not in (AuthState.GREEN, AuthState.YELLOW):
             return
 
         logger.info("Token expiring soon (~%dm). Attempting renewal...", remaining)
-        renewed, minutes_after = renew_credentials(threshold_minutes=threshold)
+        result = renew_credentials(threshold_minutes=threshold)
 
-        if renewed:
-            self.notifier.send_notification(
-                "G-Spot: Token Renewed",
-                f"Credentials refreshed automatically (~{minutes_after}m remaining).",
-            )
-            with self._lock:
-                self.status.token_expiry_minutes = minutes_after
-                self._update_ui()
-        else:
+        if not result.user_renewed:
             self.notifier.send_notification(
                 "G-Spot: Renewal Failed",
                 "Your session has likely expired. Use Connect All to sign in again.",
             )
+            return
+
+        with self._lock:
+            self.status.token_expiry_minutes = result.minutes_after
+            self._update_ui()
+
+        if result.renewed:
+            self.notifier.send_notification(
+                "G-Spot: Token Renewed",
+                f"Credentials refreshed automatically (~{result.minutes_after}m remaining).",
+            )
+        else:
+            self.notifier.send_notification(
+                "G-Spot: ADC Not Renewed",
+                f"User credentials refreshed (~{result.minutes_after}m), but "
+                "Application Default Credentials could not be. Use Connect All.",
+            )
+
+        # Re-read everything so the icon reflects what the refresh changed
+        # (ADC validity, state). Auto-renew is off for this pass so a token
+        # that is somehow still short can't loop back into another renewal.
+        self._run_check(allow_auto_renew=False)
 
     def _wait_for_next_poll(self) -> Tuple[bool, bool]:
         """
@@ -687,8 +747,9 @@ class GSpotApp:
                 self._refresh_event.clear()
 
             # A user-triggered refresh should not serve cached project/billing,
-            # and neither should the first check after a resume.
-            self._run_check(force_slow_refresh=signaled or woke)
+            # and neither should the first check after a resume. Only the
+            # user-triggered one shows "Checking..." in the menu.
+            self._run_check(force_slow_refresh=signaled or woke, show_progress=signaled)
 
     def _on_connect_all(self, icon, item) -> None:
         """Spawns terminal for interactive auth login, then refreshes."""
@@ -709,6 +770,11 @@ class GSpotApp:
                     "G-Spot: Project Switched",
                     f"Active project set to: {project_id}"
                 )
+            else:
+                self.notifier.send_notification(
+                    "G-Spot: Project Switch Failed",
+                    f"Could not switch to {project_id}: {_short_error(msg)}",
+                )
             self.trigger_refresh()
 
         threading.Thread(target=task, daemon=True).start()
@@ -723,6 +789,11 @@ class GSpotApp:
                     "G-Spot: SDK Profile Switched",
                     f"Active profile set to: {config_name}"
                 )
+            else:
+                self.notifier.send_notification(
+                    "G-Spot: Profile Switch Failed",
+                    f"Could not activate {config_name}: {_short_error(msg)}",
+                )
             self.trigger_refresh()
 
         threading.Thread(target=task, daemon=True).start()
@@ -736,6 +807,11 @@ class GSpotApp:
                 self.notifier.send_notification(
                     "G-Spot: Account Switched",
                     f"Active account set to: {account}"
+                )
+            else:
+                self.notifier.send_notification(
+                    "G-Spot: Account Switch Failed",
+                    f"Could not switch to {account}: {_short_error(msg)}",
                 )
             self.trigger_refresh()
 
@@ -789,9 +865,11 @@ class GSpotApp:
 
     def _on_toggle_auto_renew(self, icon, item) -> None:
         """Toggles proactive auto-renew and persists the choice."""
-        self.settings.auto_renew_enabled = not self.settings.auto_renew_enabled
-        saved = self.settings.save()
-        status_str = "Enabled" if self.settings.auto_renew_enabled else "Disabled"
+        with self._lock:
+            self.settings.auto_renew_enabled = not self.settings.auto_renew_enabled
+            enabled = self.settings.auto_renew_enabled
+            saved = self.settings.save()
+        status_str = "Enabled" if enabled else "Disabled"
         suffix = "" if saved else " (could not save preference)"
         self.notifier.send_notification(
             "G-Spot: Auto-Renew Updated",
@@ -801,10 +879,12 @@ class GSpotApp:
 
     def _on_toggle_notifications(self, icon, item) -> None:
         """Toggles desktop notification banners and persists the choice."""
-        self.settings.notifications_enabled = not self.settings.notifications_enabled
-        self.notifier.notifications_enabled = self.settings.notifications_enabled
-        saved = self.settings.save()
-        status_str = "Enabled" if self.settings.notifications_enabled else "Disabled"
+        with self._lock:
+            self.settings.notifications_enabled = not self.settings.notifications_enabled
+            enabled = self.settings.notifications_enabled
+            self.notifier.notifications_enabled = enabled
+            saved = self.settings.save()
+        status_str = "Enabled" if enabled else "Disabled"
         suffix = "" if saved else " (could not save preference)"
         self.notifier.send_notification(
             "G-Spot: Notifications Updated",
@@ -815,10 +895,12 @@ class GSpotApp:
 
     def _on_toggle_popup_alerts(self, icon, item) -> None:
         """Toggles modal popup alerts on auth loss and persists the choice."""
-        self.settings.popup_alerts_enabled = not self.settings.popup_alerts_enabled
-        self.notifier.popup_enabled = self.settings.popup_alerts_enabled
-        saved = self.settings.save()
-        status_str = "Enabled" if self.settings.popup_alerts_enabled else "Disabled"
+        with self._lock:
+            self.settings.popup_alerts_enabled = not self.settings.popup_alerts_enabled
+            enabled = self.settings.popup_alerts_enabled
+            self.notifier.popup_enabled = enabled
+            saved = self.settings.save()
+        status_str = "Enabled" if enabled else "Disabled"
         suffix = "" if saved else " (could not save preference)"
         self.notifier.send_notification(
             "G-Spot: Popup Alerts Updated",
@@ -848,8 +930,8 @@ class GSpotApp:
 
     def _on_open_console(self, icon, item) -> None:
         """Opens GCP Console in default web browser."""
-        pid = self.status.active_project
-        if not pid or pid.startswith("None") or pid == "Searching...":
+        pid = self.status.valid_project_id
+        if not pid:
             url = "https://console.cloud.google.com/"
         else:
             url = GCP_CONSOLE_URL.format(project_id=pid)
@@ -857,8 +939,8 @@ class GSpotApp:
 
     def _on_open_billing(self, icon, item) -> None:
         """Opens GCP Billing Console in default web browser."""
-        pid = self.status.active_project
-        if not pid or pid.startswith("None") or pid == "Searching...":
+        pid = self.status.valid_project_id
+        if not pid:
             url = "https://console.cloud.google.com/billing"
         else:
             url = GCP_BILLING_URL.format(project_id=pid)

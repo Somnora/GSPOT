@@ -3,8 +3,9 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 from gspot.clipboard import copy_to_clipboard
-from gspot.config import AuthState, GSpotStatus
+from gspot.config import AuthState, GSpotStatus, normalize_project_id
 from gspot.gcloud import (
+    BILLING_STATUS_UNAVAILABLE,
     activate_configuration,
     check_adc_auth,
     check_conflicting_env_vars,
@@ -15,6 +16,7 @@ from gspot.gcloud import (
     get_active_account,
     get_active_project,
     get_billing_snapshot,
+    invalidate_slow_cache,
     list_configurations,
     list_recent_projects,
     run_agent_health_doctor,
@@ -23,6 +25,8 @@ from gspot.gcloud import (
 )
 from gspot.icons import create_tray_icon
 from gspot.notifications import NotificationManager
+
+DELIVER = "gspot.notifications.NotificationManager._deliver"
 
 
 class TestGSpotIcons(unittest.TestCase):
@@ -57,6 +61,29 @@ class TestGSpotStatusConfig(unittest.TestCase):
 
         s = GSpotStatus(gcloud_installed=False)
         self.assertEqual(s.tooltip, "G-Spot: gcloud CLI missing")
+
+    def test_tooltip_omits_placeholder_projects(self):
+        for placeholder in ("None (Unset)", "N/A", "Searching...", ""):
+            s = GSpotStatus(state=AuthState.RED, active_project=placeholder)
+            self.assertEqual(s.tooltip, "G-Spot: Expired", placeholder)
+
+
+class TestValidProjectId(unittest.TestCase):
+    """Placeholders must never end up in a console URL or an env var."""
+
+    def test_real_project_passes_through(self):
+        self.assertEqual(GSpotStatus(active_project="my-proj-123").valid_project_id, "my-proj-123")
+
+    def test_placeholders_are_none(self):
+        for placeholder in ("", "Searching...", "None (Unset)", "None", "N/A", "   "):
+            self.assertIsNone(GSpotStatus(active_project=placeholder).valid_project_id, placeholder)
+
+    def test_default_status_has_no_project(self):
+        self.assertIsNone(GSpotStatus().valid_project_id)
+
+    def test_normalize_handles_none_and_whitespace(self):
+        self.assertIsNone(normalize_project_id(None))
+        self.assertEqual(normalize_project_id("  proj-a  "), "proj-a")
 
 
 class TestGCloudOperations(unittest.TestCase):
@@ -143,6 +170,17 @@ class TestGCloudOperations(unittest.TestCase):
         billing_info = get_billing_snapshot("my-proj")
         self.assertEqual(billing_info, "Access Restricted (No IAM)")
 
+    @patch("gspot.gcloud.run_gcloud_command")
+    def test_billing_snapshot_skips_placeholder_projects(self, mock_cmd):
+        for placeholder in ("N/A", "None (Unset)", "Searching...", ""):
+            self.assertEqual(get_billing_snapshot(placeholder), "No Project Selected")
+        mock_cmd.assert_not_called()
+
+    @patch("gspot.gcloud.run_gcloud_command")
+    def test_billing_snapshot_unknown_error_is_transient(self, mock_cmd):
+        mock_cmd.return_value = (-2, "", "Command timed out after 15 seconds")
+        self.assertEqual(get_billing_snapshot("my-proj"), BILLING_STATUS_UNAVAILABLE)
+
     def test_generate_agent_env_export(self):
         export_str = generate_agent_env_export("ai-agent-proj", "/tmp/adc.json")
         self.assertIn('export GOOGLE_CLOUD_PROJECT="ai-agent-proj"', export_str)
@@ -178,6 +216,11 @@ class TestGCloudOperations(unittest.TestCase):
         export_str = generate_agent_env_export("None (Unset)", "/tmp/adc.json")
         self.assertIn('export GOOGLE_CLOUD_PROJECT=""', export_str)
 
+    def test_env_export_blanks_every_placeholder(self):
+        for placeholder in ("N/A", "Searching..."):
+            export_str = generate_agent_env_export(placeholder, "/tmp/adc.json")
+            self.assertIn('export GOOGLE_CLOUD_PROJECT=""', export_str, placeholder)
+
 
     def test_run_agent_health_doctor(self):
         status = GSpotStatus(
@@ -203,7 +246,10 @@ class TestGCloudOperations(unittest.TestCase):
     @patch("gspot.gcloud.list_recent_projects")
     @patch("gspot.gcloud.list_configurations")
     @patch("gspot.gcloud.get_credential_expiry_minutes")
-    def test_fetch_full_status_green(self, mock_expiry, mock_cfg, mock_rec, mock_bill, mock_acc, mock_proj, mock_adc, mock_user, mock_bin):
+    @patch("gspot.gcloud.list_accounts", return_value=[("dev@example.com", True)])
+    def test_fetch_full_status_green(self, _mock_accounts, mock_expiry, mock_cfg, mock_rec, mock_bill, mock_acc, mock_proj, mock_adc, mock_user, mock_bin):
+        invalidate_slow_cache()
+        self.addCleanup(invalidate_slow_cache)
         mock_expiry.return_value = 47
         mock_bin.return_value = "/usr/local/bin/gcloud"
         mock_user.return_value = (True, "fake-user-token")
@@ -221,6 +267,7 @@ class TestGCloudOperations(unittest.TestCase):
         self.assertEqual(status.active_project, "ai-project")
         self.assertEqual(status.active_account, "dev@example.com")
         self.assertEqual(status.token_expiry_minutes, 47)
+        self.assertEqual(status.accounts, [("dev@example.com", True)])
 
 
 class TestAccountSwitching(unittest.TestCase):
@@ -285,25 +332,23 @@ class TestAccountSwitching(unittest.TestCase):
 class TestNotifications(unittest.TestCase):
     """Test notification triggers on status transitions and popup dialogs."""
 
-    @patch("gspot.notifications.notification.notify")
+    @patch(DELIVER, return_value=True)
     def test_notification_on_green_to_red(self, mock_notify):
         mgr = NotificationManager()
         mgr.popup_enabled = False
         mgr.handle_state_transition(AuthState.RED, AuthState.GREEN)
         self.assertTrue(mock_notify.called)
-        args, kwargs = mock_notify.call_args
-        self.assertIn("Connection Lost", kwargs["title"])
+        self.assertIn("Connection Lost", mock_notify.call_args.args[0])
 
-    @patch("gspot.notifications.notification.notify")
+    @patch(DELIVER, return_value=True)
     def test_notification_on_green_to_yellow(self, mock_notify):
         mgr = NotificationManager()
         mgr.popup_enabled = False
         mgr.handle_state_transition(AuthState.YELLOW, AuthState.GREEN)
         self.assertTrue(mock_notify.called)
-        args, kwargs = mock_notify.call_args
-        self.assertIn("Degraded", kwargs["title"])
+        self.assertIn("Degraded", mock_notify.call_args.args[0])
 
-    @patch("gspot.notifications.notification.notify")
+    @patch(DELIVER, return_value=True)
     def test_no_notification_same_state(self, mock_notify):
         mgr = NotificationManager()
         mgr.popup_enabled = False
@@ -328,7 +373,7 @@ class TestNotifications(unittest.TestCase):
         self.assertTrue(callback_called.wait(timeout=2))
 
     @patch("gspot.notifications.NotificationManager.show_popup_dialog")
-    @patch("gspot.notifications.notification.notify")
+    @patch(DELIVER, return_value=True)
     def test_popup_triggered_on_auth_loss(self, mock_notify, mock_popup):
         mgr = NotificationManager()
         mgr.popup_enabled = True
@@ -341,9 +386,13 @@ class TestNotifications(unittest.TestCase):
 class TestGSpotApp(unittest.TestCase):
     """Test GSpotApp initialization and menu construction."""
 
+    @patch("gspot.app.pystray.Icon")
+    @patch("gspot.app.Settings.load")
     @patch("gspot.app.fetch_full_status")
-    def test_menu_construction(self, mock_fetch):
+    def test_menu_construction(self, mock_fetch, mock_load, _mock_icon):
         from gspot.app import GSpotApp
+        from gspot.settings import Settings
+        mock_load.return_value = Settings()
         mock_fetch.return_value = GSpotStatus(
             state=AuthState.GREEN,
             user_auth_valid=True,

@@ -55,14 +55,18 @@ def parse_args():
         "--check",
         action="store_true",
         help=(
-            "Exit 0 if the credential has at least --min-minutes left, else 1. "
+            "Exit 0 if both user credentials and ADC are valid and the "
+            "credential has at least --min-minutes left, else 1. "
             "Intended as a preflight gate before an agent run."
         ),
     )
     mode.add_argument(
         "--renew",
         action="store_true",
-        help="Force a non-interactive credential refresh; exit 0 on success",
+        help=(
+            "Force a non-interactive credential refresh; exit 0 when the "
+            "credential ends up with at least --min-minutes left and ADC is valid"
+        ),
     )
     headless.add_argument(
         "--json",
@@ -79,6 +83,14 @@ def parse_args():
             f"--renew default: {DEFAULT_RENEW_MIN_MINUTES})"
         ),
     )
+    headless.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help=(
+            "With --check/--renew, accept partial auth (only one of user "
+            "credentials / ADC valid) with a warning instead of failing"
+        ),
+    )
 
     return parser.parse_args()
 
@@ -92,10 +104,10 @@ def run_headless(args) -> int:
 
     if args.check:
         minimum = args.min_minutes if args.min_minutes is not None else DEFAULT_CHECK_MIN_MINUTES
-        return cmd_check(min_minutes=minimum)
+        return cmd_check(min_minutes=minimum, allow_partial=args.allow_partial)
 
     minimum = args.min_minutes if args.min_minutes is not None else DEFAULT_RENEW_MIN_MINUTES
-    return cmd_renew(min_minutes=minimum)
+    return cmd_renew(min_minutes=minimum, allow_partial=args.allow_partial)
 
 
 def _attach_console_on_windows():

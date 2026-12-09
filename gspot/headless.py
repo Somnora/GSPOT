@@ -73,17 +73,33 @@ def cmd_status(
     return EXIT_OK
 
 
+def _missing_credential(status: GSpotStatus) -> str:
+    """Names the half of a partial credential set that is missing."""
+    if status.user_auth_valid and not status.adc_auth_valid:
+        return "ADC"
+    return "user credentials"
+
+
+def _login_hint(missing: str) -> str:
+    if missing == "ADC":
+        return "gcloud auth application-default login"
+    return "gcloud auth login"
+
+
 def cmd_check(
     min_minutes: int = DEFAULT_CHECK_MIN_MINUTES,
     stdout: Optional[TextIO] = None,
     stderr: Optional[TextIO] = None,
+    allow_partial: bool = False,
 ) -> int:
     """
     Exits 0 when the credential has at least min_minutes left, 1 otherwise.
 
     Intended to gate an agent run, so anything that leaves the remaining
     lifetime unknown or unusable fails closed rather than waving the run
-    through on an optimistic guess.
+    through on an optimistic guess. That includes partial auth: an agent on
+    the Gen AI / Vertex SDKs reads ADC, so user credentials alone are not
+    enough. allow_partial accepts either half, with a warning.
     """
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
@@ -102,6 +118,15 @@ def cmd_check(
         print("no valid credentials; run 'gcloud auth login'", file=err)
         return EXIT_FAIL
 
+    if status.state == AuthState.YELLOW and not allow_partial:
+        missing = _missing_credential(status)
+        print(
+            f"partial auth: {missing} missing or expired; run "
+            f"'{_login_hint(missing)}' (or pass --allow-partial to accept)",
+            file=err,
+        )
+        return EXIT_FAIL
+
     remaining = status.token_expiry_minutes
     if remaining is None:
         print("token expiry unknown; refusing to assume it is safe", file=err)
@@ -115,10 +140,9 @@ def cmd_check(
         return EXIT_FAIL
 
     if status.state == AuthState.YELLOW:
-        # Enough time on the clock, but half the credential set is missing -
-        # an ADC-based agent will still fail. Worth saying out loud.
-        missing = "ADC" if status.user_auth_valid else "user credentials"
-        print(f"warning: partial auth, {missing} missing", file=err)
+        # Only reachable with allow_partial. Enough time on the clock, but half
+        # the credential set is missing - worth saying out loud.
+        print(f"warning: partial auth, {_missing_credential(status)} missing", file=err)
 
     print(f"ok: ~{remaining}m left (need {min_minutes}m)", file=out)
     return EXIT_OK
@@ -128,32 +152,49 @@ def cmd_renew(
     min_minutes: int = DEFAULT_RENEW_MIN_MINUTES,
     stdout: Optional[TextIO] = None,
     stderr: Optional[TextIO] = None,
+    allow_partial: bool = False,
 ) -> int:
     """
     Forces a non-interactive refresh. Exits 0 when the credential ends up with
-    at least min_minutes left, 1 when only an interactive login can help.
+    at least min_minutes left and ADC is usable, 1 when only an interactive
+    login can help.
 
     A token that already had plenty of time is not refreshed and is not a
     failure, so success is judged on the time remaining afterwards rather than
-    on whether the expiry moved.
+    on whether the expiry moved - and never on the "renewed" flag alone, which
+    says the token moved, not that it moved far enough. allow_partial accepts
+    a working user credential when ADC could not be refreshed, as --check does.
     """
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
 
-    renewed, minutes_after = renew_credentials(threshold_minutes=min_minutes)
+    result = renew_credentials(threshold_minutes=min_minutes)
+    minutes_after = result.minutes_after
 
-    if renewed:
+    if minutes_after is None or minutes_after < min_minutes:
+        if minutes_after is not None:
+            print(f"credential has ~{minutes_after}m left, need {min_minutes}m", file=err)
+        print(
+            "renewal did not extend the credential; the session has likely "
+            "expired - run 'gcloud auth login' and "
+            "'gcloud auth application-default login'",
+            file=err,
+        )
+        return EXIT_FAIL
+
+    if not result.adc_ok:
+        if not allow_partial:
+            print(
+                f"user credential has ~{minutes_after}m left, but ADC could not "
+                "be refreshed; run 'gcloud auth application-default login' "
+                "(or pass --allow-partial to accept)",
+                file=err,
+            )
+            return EXIT_FAIL
+        print("warning: ADC could not be refreshed", file=err)
+
+    if result.user_renewed:
         print(f"renewed: ~{minutes_after}m remaining", file=out)
-        return EXIT_OK
-
-    if minutes_after is not None and minutes_after >= min_minutes:
+    else:
         print(f"no refresh needed: ~{minutes_after}m remaining", file=out)
-        return EXIT_OK
-
-    print(
-        "renewal did not extend the credential; the session has likely "
-        "expired - run 'gcloud auth login' and "
-        "'gcloud auth application-default login'",
-        file=err,
-    )
-    return EXIT_FAIL
+    return EXIT_OK

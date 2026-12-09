@@ -89,6 +89,24 @@ ACCESS_CONTEXT_MANAGER_SESSION_URL = (
 PERSONAL_ACCOUNT_DOMAINS = frozenset({"gmail.com", "googlemail.com"})
 
 
+def normalize_project_id(value: Optional[str]) -> Optional[str]:
+    """
+    Returns a usable project ID, or None for G-Spot's placeholder values.
+
+    The status carries display placeholders rather than None when there is no
+    project ("Searching...", "None (Unset)", "N/A"). None of them can collide
+    with a real ID - project IDs are lowercase letters, digits and hyphens -
+    but every caller that builds a URL or an env var has to filter them out,
+    and doing that in one place keeps them from drifting apart.
+    """
+    if not value:
+        return None
+    value = value.strip()
+    if not value or value == "N/A" or value.startswith(("Searching", "None")):
+        return None
+    return value
+
+
 @dataclass
 class GSpotStatus:
     """Represents the current snapshot of Google Cloud SDK status."""
@@ -126,13 +144,17 @@ class GSpotStatus:
         return domain is not None and domain in PERSONAL_ACCOUNT_DOMAINS
 
     @property
+    def valid_project_id(self) -> Optional[str]:
+        """The active project ID, or None when it is a placeholder."""
+        return normalize_project_id(self.active_project)
+
+    @property
     def tooltip(self) -> str:
         if not self.gcloud_installed:
             return "G-Spot: gcloud CLI missing"
 
-        proj_suffix = ""
-        if self.active_project and not self.active_project.startswith("Searching") and not self.active_project.startswith("None") and self.active_project != "N/A":
-            proj_suffix = f" ({self.active_project})"
+        project_id = self.valid_project_id
+        proj_suffix = f" ({project_id})" if project_id else ""
 
         if self.state == AuthState.SEARCHING:
             return f"G-Spot: Searching...{proj_suffix}"

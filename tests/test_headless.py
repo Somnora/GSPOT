@@ -15,6 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from gspot.config import AuthState, GSpotStatus
+from gspot.gcloud import RenewalResult
 from gspot.headless import (
     EXIT_FAIL,
     EXIT_OK,
@@ -45,10 +46,12 @@ def make_status(**overrides) -> GSpotStatus:
 class TestCheckExitCodes(unittest.TestCase):
     """--check must fail closed on anything it cannot positively verify."""
 
-    def _check(self, status, min_minutes):
+    def _check(self, status, min_minutes, allow_partial=False):
         out, err = io.StringIO(), io.StringIO()
         with patch("gspot.headless.fetch_full_status", return_value=status):
-            code = cmd_check(min_minutes=min_minutes, stdout=out, stderr=err)
+            code = cmd_check(
+                min_minutes=min_minutes, stdout=out, stderr=err, allow_partial=allow_partial
+            )
         return code, out.getvalue(), err.getvalue()
 
     def test_passes_with_ample_time(self):
@@ -111,50 +114,147 @@ class TestCheckExitCodes(unittest.TestCase):
         self.assertEqual(code, EXIT_FAIL)
         self.assertIn("gcloud", err)
 
-    def test_partial_auth_passes_but_warns(self):
+    def test_partial_auth_fails_closed_by_default(self):
+        # Agents on the Gen AI / Vertex SDKs read ADC, so a gate that waves
+        # through user-credentials-only would pass a run that then 401s.
         code, out, err = self._check(
             make_status(state=AuthState.YELLOW, adc_auth_valid=False), 30
         )
+        self.assertEqual(code, EXIT_FAIL)
+        self.assertEqual(out, "")
+        self.assertIn("ADC", err)
+        self.assertIn("application-default login", err)
+        self.assertIn("--allow-partial", err)
+
+    def test_partial_auth_missing_user_creds_names_them(self):
+        code, _, err = self._check(
+            make_status(state=AuthState.YELLOW, user_auth_valid=False), 30
+        )
+        self.assertEqual(code, EXIT_FAIL)
+        self.assertIn("user credentials", err)
+        self.assertIn("'gcloud auth login'", err)
+
+    def test_partial_auth_passes_with_allow_partial_but_warns(self):
+        code, out, err = self._check(
+            make_status(state=AuthState.YELLOW, adc_auth_valid=False), 30, allow_partial=True
+        )
         self.assertEqual(code, EXIT_OK)
         self.assertIn("ok:", out)
+        self.assertIn("warning", err)
         self.assertIn("ADC", err)
+
+    def test_allow_partial_still_enforces_min_minutes(self):
+        code, _, err = self._check(
+            make_status(state=AuthState.YELLOW, adc_auth_valid=False, token_expiry_minutes=5),
+            30,
+            allow_partial=True,
+        )
+        self.assertEqual(code, EXIT_FAIL)
+        self.assertIn("5m", err)
+
+    def test_allow_partial_does_not_pass_red(self):
+        code, _, _ = self._check(
+            make_status(state=AuthState.RED, user_auth_valid=False, adc_auth_valid=False),
+            0,
+            allow_partial=True,
+        )
+        self.assertEqual(code, EXIT_FAIL)
 
 
 class TestRenewExitCodes(unittest.TestCase):
 
-    def _renew(self, renew_result, min_minutes=55):
+    def _renew(self, renew_result, min_minutes=55, allow_partial=False):
         out, err = io.StringIO(), io.StringIO()
         with patch("gspot.headless.renew_credentials", return_value=renew_result):
-            code = cmd_renew(min_minutes=min_minutes, stdout=out, stderr=err)
+            code = cmd_renew(
+                min_minutes=min_minutes, stdout=out, stderr=err, allow_partial=allow_partial
+            )
         return code, out.getvalue(), err.getvalue()
 
     def test_renewed_exits_zero(self):
-        code, out, _ = self._renew((True, 60))
+        code, out, _ = self._renew(RenewalResult(True, 60, user_renewed=True, adc_ok=True))
         self.assertEqual(code, EXIT_OK)
-        self.assertIn("60m", out)
+        self.assertIn("renewed: ~60m", out)
 
     def test_not_renewed_but_still_ample_exits_zero(self):
         # gcloud declines to refresh a token that is not near expiry. That is
         # not a failure, and treating it as one would break the documented
         # `--check || --renew` one-liner.
-        code, out, _ = self._renew((False, 58), min_minutes=30)
+        code, out, _ = self._renew(RenewalResult(False, 58, adc_ok=True), min_minutes=30)
         self.assertEqual(code, EXIT_OK)
         self.assertIn("no refresh needed", out)
 
     def test_not_renewed_and_short_exits_one(self):
-        code, _, err = self._renew((False, 3), min_minutes=30)
+        code, _, err = self._renew(RenewalResult(False, 3, adc_ok=True), min_minutes=30)
         self.assertEqual(code, EXIT_FAIL)
         self.assertIn("gcloud auth login", err)
 
     def test_unknown_expiry_after_renew_exits_one(self):
-        code, _, err = self._renew((False, None))
+        code, _, err = self._renew(RenewalResult(False, None))
         self.assertEqual(code, EXIT_FAIL)
         self.assertIn("expired", err)
 
+    def test_renewed_flag_alone_is_not_enough(self):
+        # Regression: a "renewed" result exited 0 even when the token it
+        # produced was still short of --min-minutes.
+        code, out, err = self._renew(
+            RenewalResult(True, 20, user_renewed=True, adc_ok=True), min_minutes=55
+        )
+        self.assertEqual(code, EXIT_FAIL)
+        self.assertEqual(out, "")
+        self.assertIn("20m", err)
+        self.assertIn("55m", err)
+
+    def test_adc_failure_exits_one_by_default(self):
+        code, out, err = self._renew(
+            RenewalResult(False, 59, user_renewed=True, adc_ok=False), min_minutes=30
+        )
+        self.assertEqual(code, EXIT_FAIL)
+        self.assertEqual(out, "")
+        self.assertIn("application-default login", err)
+
+    def test_adc_failure_with_allow_partial_exits_zero_and_warns(self):
+        code, out, err = self._renew(
+            RenewalResult(False, 59, user_renewed=True, adc_ok=False),
+            min_minutes=30,
+            allow_partial=True,
+        )
+        self.assertEqual(code, EXIT_OK)
+        self.assertIn("renewed: ~59m", out)
+        self.assertIn("warning", err)
+
     def test_min_minutes_is_passed_through_as_threshold(self):
-        with patch("gspot.headless.renew_credentials", return_value=(True, 60)) as m:
+        with patch(
+            "gspot.headless.renew_credentials",
+            return_value=RenewalResult(True, 60, user_renewed=True, adc_ok=True),
+        ) as m:
             cmd_renew(min_minutes=42, stdout=io.StringIO(), stderr=io.StringIO())
         m.assert_called_once_with(threshold_minutes=42)
+
+
+class TestAllowPartialFlag(unittest.TestCase):
+    """main.py wires --allow-partial through to both gates."""
+
+    def _dispatch(self, argv):
+        import main
+        with patch.object(sys, "argv", ["gspot"] + argv):
+            args = main.parse_args()
+        with patch("gspot.headless.cmd_check", return_value=EXIT_OK) as check, \
+             patch("gspot.headless.cmd_renew", return_value=EXIT_OK) as renew:
+            main.run_headless(args)
+        return check, renew
+
+    def test_check_is_strict_by_default(self):
+        check, _ = self._dispatch(["--check"])
+        check.assert_called_once_with(min_minutes=30, allow_partial=False)
+
+    def test_check_passes_allow_partial(self):
+        check, _ = self._dispatch(["--check", "--min-minutes", "20", "--allow-partial"])
+        check.assert_called_once_with(min_minutes=20, allow_partial=True)
+
+    def test_renew_passes_allow_partial(self):
+        _, renew = self._dispatch(["--renew", "--allow-partial"])
+        renew.assert_called_once_with(min_minutes=55, allow_partial=True)
 
 
 class TestStatusOutput(unittest.TestCase):
