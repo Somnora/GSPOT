@@ -58,14 +58,18 @@ class TestSettingsPersistence(unittest.TestCase):
         with open(self.path, "w", encoding="utf-8") as f:
             f.write("{ this is not valid json")
 
-        settings = Settings.load()
+        with self.assertLogs("gspot.settings", level="WARNING") as logs:
+            settings = Settings.load()
         self.assertTrue(settings.auto_renew_enabled)
+        self.assertIn("using defaults", logs.output[0])
 
     def test_non_object_json_falls_back_to_defaults(self):
         with open(self.path, "w", encoding="utf-8") as f:
             json.dump(["not", "an", "object"], f)
 
-        self.assertEqual(Settings.load().check_interval_seconds, DEFAULT_CHECK_INTERVAL_SECONDS)
+        with self.assertLogs("gspot.settings", level="WARNING"):
+            settings = Settings.load()
+        self.assertEqual(settings.check_interval_seconds, DEFAULT_CHECK_INTERVAL_SECONDS)
 
     def test_unknown_keys_are_ignored(self):
         with open(self.path, "w", encoding="utf-8") as f:

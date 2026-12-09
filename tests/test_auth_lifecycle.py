@@ -4,20 +4,45 @@ import json
 import os
 import socket
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from gspot.config import AuthState, GSpotStatus
 from gspot.gcloud import (
+    RenewalResult,
     _parse_expiry_to_minutes,
     fetch_full_status,
     get_credential_expiry_minutes,
+    invalidate_slow_cache,
     is_network_reachable,
     renew_credentials,
 )
 from gspot.icons import create_tray_icon
 from gspot.notifications import NotificationManager
+from tests.helpers import isolate_config_dir
+
+# Notification tests patch the delivery seam rather than plyer: resolving
+# plyer's proxy on macOS prints an ImportError traceback (it wants pyobjus),
+# and these tests are about *whether* G-Spot alerts, not how a banner is drawn.
+DELIVER = "gspot.notifications.NotificationManager._deliver"
+
+
+def delivered_titles(mock_deliver):
+    """Titles passed to _deliver, in call order."""
+    return [c.args[0] for c in mock_deliver.call_args_list]
+
+
+def wait_until(predicate, timeout=5.0):
+    """Polls predicate until it is true or timeout passes; returns its last value."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
 
 
 def _iso_in(minutes: int) -> str:
@@ -96,29 +121,72 @@ class TestRenewal(unittest.TestCase):
     def test_reports_renewed_when_expiry_extends(self, mock_expiry, _mock_adc):
         mock_expiry.side_effect = [4, 59]
 
-        renewed, remaining = renew_credentials(threshold_minutes=10)
-        self.assertTrue(renewed)
-        self.assertEqual(remaining, 59)
+        result = renew_credentials(threshold_minutes=10)
+        self.assertTrue(result.renewed)
+        self.assertTrue(result.user_renewed)
+        self.assertTrue(result.adc_ok)
+        self.assertEqual(result.minutes_after, 59)
 
     @patch("gspot.gcloud.check_adc_auth", return_value=(False, None))
     @patch("gspot.gcloud.get_credential_expiry_minutes")
     def test_reports_failure_when_expiry_does_not_move(self, mock_expiry, _mock_adc):
         mock_expiry.side_effect = [3, 3]
 
-        renewed, remaining = renew_credentials(threshold_minutes=10)
-        self.assertFalse(renewed)
-        self.assertEqual(remaining, 3)
+        result = renew_credentials(threshold_minutes=10)
+        self.assertFalse(result.renewed)
+        self.assertFalse(result.user_renewed)
+        self.assertEqual(result.minutes_after, 3)
 
     @patch("gspot.gcloud.check_adc_auth", return_value=(False, None))
     @patch("gspot.gcloud.get_credential_expiry_minutes", return_value=None)
     def test_reports_failure_when_expiry_unknown(self, _mock_expiry, _mock_adc):
-        renewed, remaining = renew_credentials()
-        self.assertFalse(renewed)
-        self.assertIsNone(remaining)
+        result = renew_credentials()
+        self.assertFalse(result.renewed)
+        self.assertIsNone(result.minutes_after)
+
+    @patch("gspot.gcloud.check_adc_auth", return_value=(True, "ya29.adc"))
+    @patch("gspot.gcloud.get_credential_expiry_minutes")
+    def test_unknown_before_and_short_after_is_not_renewed(self, mock_expiry, _mock_adc):
+        # Regression: with no "before" reading, any "after" used to count as
+        # renewed - including a token with 3 minutes left.
+        mock_expiry.side_effect = [None, 3]
+
+        result = renew_credentials(threshold_minutes=10)
+        self.assertFalse(result.renewed)
+        self.assertFalse(result.user_renewed)
+        self.assertEqual(result.minutes_after, 3)
+
+    @patch("gspot.gcloud.check_adc_auth", return_value=(True, "ya29.adc"))
+    @patch("gspot.gcloud.get_credential_expiry_minutes")
+    def test_unknown_before_and_ample_after_is_renewed(self, mock_expiry, _mock_adc):
+        mock_expiry.side_effect = [None, 59]
+
+        result = renew_credentials(threshold_minutes=10)
+        self.assertTrue(result.renewed)
+        self.assertEqual(result.minutes_after, 59)
+
+    @patch("gspot.gcloud.check_adc_auth", return_value=(False, None))
+    @patch("gspot.gcloud.get_credential_expiry_minutes")
+    def test_user_refreshed_but_adc_failed_is_not_renewed(self, mock_expiry, _mock_adc):
+        # Agents on the Gen AI / Vertex SDKs read ADC; a fresh user token
+        # alone does not make them work again.
+        mock_expiry.side_effect = [4, 59]
+
+        result = renew_credentials(threshold_minutes=10)
+        self.assertFalse(result.renewed)
+        self.assertTrue(result.user_renewed)
+        self.assertFalse(result.adc_ok)
+        self.assertEqual(result.minutes_after, 59)
 
 
 class TestConnectivity(unittest.TestCase):
     """Offline and expired are different problems and must look different."""
+
+    def setUp(self):
+        # fetch_full_status keeps a module-level slow-call cache; start clean
+        # and leave nothing behind for the next test.
+        invalidate_slow_cache()
+        self.addCleanup(invalidate_slow_cache)
 
     @patch("gspot.gcloud.socket.create_connection")
     def test_reachable_when_socket_opens(self, mock_conn):
@@ -134,10 +202,13 @@ class TestConnectivity(unittest.TestCase):
         self.assertFalse(is_network_reachable())
 
     @patch("gspot.gcloud.find_gcloud_binary", return_value="/usr/bin/gcloud")
+    @patch("gspot.gcloud._run_config_helper", return_value=None)
     @patch("gspot.gcloud.check_user_auth", return_value=(False, None))
     @patch("gspot.gcloud.check_adc_auth", return_value=(False, None))
     @patch("gspot.gcloud.get_active_project", return_value="proj")
     @patch("gspot.gcloud.get_active_account", return_value="dev@corp.com")
+    @patch("gspot.gcloud.list_accounts", return_value=[])
+    @patch("gspot.gcloud.list_configurations", return_value=[("default", True)])
     @patch("gspot.gcloud.is_network_reachable", return_value=False)
     def test_total_failure_offline_is_not_red(self, *_mocks):
         status = fetch_full_status()
@@ -146,10 +217,13 @@ class TestConnectivity(unittest.TestCase):
         self.assertIn("No network", status.error_message)
 
     @patch("gspot.gcloud.find_gcloud_binary", return_value="/usr/bin/gcloud")
+    @patch("gspot.gcloud._run_config_helper", return_value=None)
     @patch("gspot.gcloud.check_user_auth", return_value=(False, None))
     @patch("gspot.gcloud.check_adc_auth", return_value=(False, None))
     @patch("gspot.gcloud.get_active_project", return_value="proj")
     @patch("gspot.gcloud.get_active_account", return_value="dev@corp.com")
+    @patch("gspot.gcloud.list_accounts", return_value=[])
+    @patch("gspot.gcloud.list_configurations", return_value=[("default", True)])
     @patch("gspot.gcloud.is_network_reachable", return_value=True)
     def test_total_failure_online_is_red(self, *_mocks):
         status = fetch_full_status()
@@ -171,76 +245,175 @@ class TestConnectivity(unittest.TestCase):
 class TestStartupAlerting(unittest.TestCase):
     """Opening a laptop to dead credentials is the most common real case."""
 
-    @patch("gspot.notifications.notification.notify")
-    def test_first_check_red_notifies(self, mock_notify):
+    @patch(DELIVER, return_value=True)
+    def test_first_check_red_notifies(self, mock_deliver):
         mgr = NotificationManager()
         mgr.popup_enabled = False
         mgr.handle_state_transition(AuthState.RED, None)
 
-        self.assertTrue(mock_notify.called)
-        self.assertIn("Not Authenticated", mock_notify.call_args[1]["title"])
+        self.assertTrue(mock_deliver.called)
+        self.assertIn("Not Authenticated", mock_deliver.call_args.args[0])
 
     @patch("gspot.notifications.NotificationManager.show_popup_dialog")
-    @patch("gspot.notifications.notification.notify")
-    def test_first_check_red_pops_dialog(self, _mock_notify, mock_popup):
+    @patch(DELIVER, return_value=True)
+    def test_first_check_red_pops_dialog(self, _mock_deliver, mock_popup):
         mgr = NotificationManager()
         mgr.popup_enabled = True
         mgr.handle_state_transition(AuthState.RED, None)
 
         self.assertTrue(mock_popup.called)
 
-    @patch("gspot.notifications.notification.notify")
-    def test_first_check_yellow_notifies(self, mock_notify):
+    @patch(DELIVER, return_value=True)
+    def test_first_check_yellow_notifies(self, mock_deliver):
         mgr = NotificationManager()
         mgr.popup_enabled = False
         mgr.handle_state_transition(AuthState.YELLOW, AuthState.SEARCHING)
 
-        self.assertTrue(mock_notify.called)
-        self.assertIn("Degraded", mock_notify.call_args[1]["title"])
+        self.assertTrue(mock_deliver.called)
+        self.assertIn("Degraded", mock_deliver.call_args.args[0])
 
-    @patch("gspot.notifications.notification.notify")
-    def test_first_check_green_stays_quiet(self, mock_notify):
+    @patch(DELIVER, return_value=True)
+    def test_first_check_green_stays_quiet(self, mock_deliver):
         mgr = NotificationManager()
         mgr.popup_enabled = False
         mgr.handle_state_transition(AuthState.GREEN, None)
 
-        self.assertFalse(mock_notify.called)
+        self.assertFalse(mock_deliver.called)
 
     @patch("gspot.notifications.NotificationManager.show_popup_dialog")
-    @patch("gspot.notifications.notification.notify")
-    def test_offline_never_pops_a_reauth_dialog(self, mock_notify, mock_popup):
+    @patch(DELIVER, return_value=True)
+    def test_offline_never_pops_a_reauth_dialog(self, mock_deliver, mock_popup):
         mgr = NotificationManager()
         mgr.popup_enabled = True
         mgr.handle_state_transition(AuthState.OFFLINE, AuthState.GREEN)
 
         self.assertFalse(mock_popup.called)
-        self.assertTrue(mock_notify.called)
-        self.assertIn("Offline", mock_notify.call_args[1]["title"])
+        self.assertTrue(mock_deliver.called)
+        self.assertIn("Offline", mock_deliver.call_args.args[0])
 
-    @patch("gspot.notifications.notification.notify")
-    def test_offline_on_first_check_stays_quiet(self, mock_notify):
+    @patch(DELIVER, return_value=True)
+    def test_offline_on_first_check_stays_quiet(self, mock_deliver):
         mgr = NotificationManager()
         mgr.popup_enabled = False
         mgr.handle_state_transition(AuthState.OFFLINE, None)
 
-        self.assertFalse(mock_notify.called)
+        self.assertFalse(mock_deliver.called)
 
-    @patch("gspot.notifications.notification.notify")
-    def test_notifications_disabled_suppresses_banners(self, mock_notify):
+    @patch(DELIVER, return_value=True)
+    def test_notifications_disabled_suppresses_banners(self, mock_deliver):
         mgr = NotificationManager()
         mgr.notifications_enabled = False
+        mgr.popup_enabled = False
         mgr.handle_state_transition(AuthState.RED, None)
 
-        self.assertFalse(mock_notify.called)
+        self.assertFalse(mock_deliver.called)
 
-    @patch("gspot.notifications.notification.notify")
-    def test_notifications_disabled_respects_force(self, mock_notify):
+    @patch(DELIVER, return_value=True)
+    def test_notifications_disabled_respects_force(self, mock_deliver):
         mgr = NotificationManager()
         mgr.notifications_enabled = False
         result = mgr.send_notification("Title", "Message", force=True)
 
         self.assertTrue(result)
-        self.assertTrue(mock_notify.called)
+        self.assertTrue(mock_deliver.called)
+
+
+class TestDegradationFromOfflineAndPartial(unittest.TestCase):
+    """
+    Regression: alerts used to fire only from GREEN or at startup, so coming
+    back online to dead credentials, or partial auth decaying to none, was
+    silent - the icon changed colour and nothing else happened.
+    """
+
+    def _transition(self, current, previous, popups=True):
+        mgr = NotificationManager()
+        mgr.popup_enabled = popups
+        with patch(DELIVER, return_value=True) as deliver, \
+             patch.object(NotificationManager, "show_popup_dialog") as popup:
+            mgr.handle_state_transition(current, previous, on_reauth_confirm=lambda: None)
+        return delivered_titles(deliver), popup
+
+    def test_offline_to_red_alerts_and_pops(self):
+        titles, popup = self._transition(AuthState.RED, AuthState.OFFLINE)
+        self.assertEqual(len(titles), 1)
+        self.assertIn("Back Online", titles[0])
+        self.assertTrue(popup.called)
+
+    def test_offline_to_yellow_alerts_and_pops(self):
+        titles, popup = self._transition(AuthState.YELLOW, AuthState.OFFLINE)
+        self.assertEqual(len(titles), 1)
+        self.assertIn("Degraded", titles[0])
+        self.assertTrue(popup.called)
+
+    def test_yellow_to_red_alerts_and_pops(self):
+        titles, popup = self._transition(AuthState.RED, AuthState.YELLOW)
+        self.assertEqual(len(titles), 1)
+        self.assertIn("Connection Lost", titles[0])
+        self.assertTrue(popup.called)
+
+    def test_popups_disabled_still_sends_the_banner(self):
+        titles, popup = self._transition(AuthState.RED, AuthState.OFFLINE, popups=False)
+        self.assertEqual(len(titles), 1)
+        self.assertFalse(popup.called)
+
+    def test_red_to_yellow_is_a_quiet_partial_recovery(self):
+        titles, popup = self._transition(AuthState.YELLOW, AuthState.RED)
+        self.assertEqual(titles, [])
+        self.assertFalse(popup.called)
+
+    def test_offline_to_green_stays_quiet(self):
+        titles, popup = self._transition(AuthState.GREEN, AuthState.OFFLINE)
+        self.assertEqual(titles, [])
+        self.assertFalse(popup.called)
+
+
+class TestPopupStacking(unittest.TestCase):
+    """A poll landing while a popup is unanswered must not stack a second one."""
+
+    def test_second_popup_is_refused_while_first_is_open(self):
+        release = threading.Event()
+        shown = []
+
+        def blocking_dialog(_self, title, *_args):
+            shown.append(title)
+            release.wait(timeout=5)
+            return False
+
+        mgr = NotificationManager()
+        unlocked = lambda: not mgr._popup_lock.locked()
+        with patch.object(NotificationManager, "_run_popup_dialog", blocking_dialog):
+            self.assertTrue(mgr.show_popup_dialog("first", "m"))
+            self.assertFalse(mgr.show_popup_dialog("second", "m"))
+            release.set()
+
+            # Once the first is answered, a new popup is allowed again.
+            self.assertTrue(wait_until(unlocked))
+            self.assertTrue(mgr.show_popup_dialog("third", "m"))
+            self.assertTrue(wait_until(unlocked))
+
+        self.assertEqual(shown, ["first", "third"])
+
+    def test_confirm_runs_after_the_lock_is_released(self):
+        seen = {}
+        done = threading.Event()
+        mgr = NotificationManager()
+
+        def on_confirm():
+            seen["locked"] = mgr._popup_lock.locked()
+            done.set()
+
+        with patch.object(NotificationManager, "_run_popup_dialog", return_value=True):
+            mgr.show_popup_dialog("t", "m", on_confirm=on_confirm)
+            self.assertTrue(done.wait(timeout=5))
+
+        self.assertFalse(seen["locked"])
+
+    def test_failed_dialog_releases_the_lock(self):
+        mgr = NotificationManager()
+        with patch.object(NotificationManager, "_run_popup_dialog", side_effect=RuntimeError("boom")), \
+             self.assertLogs("gspot.notifications", level="ERROR"):
+            mgr.show_popup_dialog("t", "m")
+            self.assertTrue(wait_until(lambda: not mgr._popup_lock.locked()))
 
 
 class TestSessionPolicyDetection(unittest.TestCase):
@@ -270,13 +443,16 @@ class TestSessionPolicyDetection(unittest.TestCase):
 class TestAppBehavior(unittest.TestCase):
     """App-level wiring: menu gating, real renewal, and persisted toggles."""
 
+    def setUp(self):
+        isolate_config_dir(self)
+
     def _make_app(self, status, settings=None):
         from gspot.app import GSpotApp
         from gspot.settings import Settings
 
         with patch("gspot.app.fetch_full_status", return_value=status), \
              patch("gspot.settings.Settings.load", return_value=settings or Settings()), \
-             patch("gspot.app.create_tray_icon"), \
+             patch("gspot.app.get_tray_icon"), \
              patch("gspot.app.pystray.Icon"):
             app = GSpotApp(check_interval=60)
             app.status = status
@@ -307,15 +483,53 @@ class TestAppBehavior(unittest.TestCase):
 
     @patch("gspot.app.renew_credentials")
     def test_auto_renew_actually_calls_renewal(self, mock_renew):
-        mock_renew.return_value = (True, 58)
+        mock_renew.return_value = RenewalResult(True, 58, user_renewed=True, adc_ok=True)
         status = GSpotStatus(state=AuthState.GREEN, token_expiry_minutes=4)
         app = self._make_app(status)
 
-        with patch.object(app.notifier, "send_notification"), patch.object(app, "_update_ui"):
+        with patch.object(app.notifier, "send_notification") as mock_notify, \
+             patch.object(app, "_update_ui"), \
+             patch.object(app, "_run_check") as mock_check:
+            app._maybe_auto_renew()
+
+        # Default threshold 10, plus the rounding buffer.
+        mock_renew.assert_called_once_with(threshold_minutes=12)
+        self.assertEqual(app.status.token_expiry_minutes, 58)
+        # Routine success is quiet by default (Notify on Auto-Renew is off).
+        mock_notify.assert_not_called()
+        # A successful renewal re-reads status straight away, without
+        # re-entering auto-renew.
+        mock_check.assert_called_once_with(allow_auto_renew=False)
+
+    @patch("gspot.app.renew_credentials")
+    def test_auto_renew_admits_when_only_adc_failed(self, mock_renew):
+        mock_renew.return_value = RenewalResult(False, 58, user_renewed=True, adc_ok=False)
+        app = self._make_app(GSpotStatus(state=AuthState.GREEN, token_expiry_minutes=4))
+
+        with patch.object(app.notifier, "send_notification") as mock_notify, \
+             patch.object(app, "_update_ui"), \
+             patch.object(app, "_run_check") as mock_check:
+            app._maybe_auto_renew()
+
+        self.assertIn("ADC Not Renewed", mock_notify.call_args[0][0])
+        self.assertEqual(app.status.token_expiry_minutes, 58)
+        mock_check.assert_called_once_with(allow_auto_renew=False)
+
+    @patch("gspot.app.renew_credentials")
+    def test_auto_renew_reads_status_under_the_lock(self, mock_renew):
+        mock_renew.return_value = RenewalResult(False, 2)
+        app = self._make_app(GSpotStatus())
+        app._lock = RecordingLock()
+        app.status = LockAuditingStatus(
+            state=AuthState.GREEN, token_expiry_minutes=2, lock=app._lock
+        )
+
+        with patch.object(app.notifier, "send_notification"):
             app._maybe_auto_renew()
 
         self.assertTrue(mock_renew.called)
-        self.assertEqual(app.status.token_expiry_minutes, 58)
+        self.assertTrue(app.status.audited_reads)
+        self.assertTrue(all(app.status.audited_reads), "status read outside self._lock")
 
     @patch("gspot.app.renew_credentials")
     def test_auto_renew_skipped_when_plenty_of_time(self, mock_renew):
@@ -337,14 +551,16 @@ class TestAppBehavior(unittest.TestCase):
 
     @patch("gspot.app.renew_credentials")
     def test_auto_renew_reports_failure_honestly(self, mock_renew):
-        mock_renew.return_value = (False, 2)
+        mock_renew.return_value = RenewalResult(False, 2)
         status = GSpotStatus(state=AuthState.GREEN, token_expiry_minutes=2)
         app = self._make_app(status)
 
-        with patch.object(app.notifier, "send_notification") as mock_notify:
+        with patch.object(app.notifier, "send_notification") as mock_notify, \
+             patch.object(app, "_run_check") as mock_check:
             app._maybe_auto_renew()
 
         self.assertIn("Renewal Failed", mock_notify.call_args[0][0])
+        self.assertFalse(mock_check.called)
 
     @patch("gspot.app.renew_credentials")
     def test_auto_renew_skipped_when_offline(self, mock_renew):
@@ -388,6 +604,127 @@ class TestAppBehavior(unittest.TestCase):
         self.assertFalse(app.settings.popup_alerts_enabled)
         self.assertFalse(app.notifier.popup_enabled)
         self.assertTrue(mock_save.called)
+
+    def test_settings_are_mutated_and_saved_under_the_lock(self):
+        app = self._make_app(GSpotStatus())
+        app._lock = RecordingLock()
+        held_during_save = []
+
+        def record_save():
+            held_during_save.append(app._lock.held)
+            return True
+
+        with patch.object(app.settings, "save", side_effect=record_save), \
+             patch.object(app.notifier, "send_notification"), \
+             patch.object(app, "_update_ui"):
+            app._on_toggle_auto_renew(None, None)
+            app._on_toggle_notifications(None, None)
+            app._on_toggle_popup_alerts(None, None)
+            app._on_toggle_quick_link("bigquery")
+            app._on_reset_quick_links()
+
+        self.assertEqual(len(held_during_save), 5)
+        self.assertTrue(all(held_during_save), held_during_save)
+
+
+class TestSwitchActionFeedback(unittest.TestCase):
+    """A failed switch used to be logged and otherwise silent."""
+
+    def setUp(self):
+        isolate_config_dir(self)
+
+    def _make_app(self):
+        from gspot.app import GSpotApp
+        from gspot.settings import Settings
+
+        with patch("gspot.settings.Settings.load", return_value=Settings()), \
+             patch("gspot.app.get_tray_icon"), \
+             patch("gspot.app.pystray.Icon"):
+            return GSpotApp(check_interval=60)
+
+    def _run_switch(self, target, invoke, result):
+        app = self._make_app()
+        refreshed = threading.Event()
+        with patch(target, return_value=result), \
+             patch.object(app.notifier, "send_notification") as mock_notify, \
+             patch.object(app, "trigger_refresh", side_effect=refreshed.set):
+            invoke(app)
+            self.assertTrue(refreshed.wait(timeout=5), "switch task never finished")
+        return mock_notify
+
+    def test_failed_project_switch_notifies_with_the_reason(self):
+        mock_notify = self._run_switch(
+            "gspot.app.set_active_project",
+            lambda app: app._on_switch_project("locked-proj"),
+            (False, "ERROR: (gcloud.config.set) PERMISSION_DENIED\nstack trace junk"),
+        )
+        title, message = mock_notify.call_args[0][:2]
+        self.assertIn("Project Switch Failed", title)
+        self.assertIn("PERMISSION_DENIED", message)
+        self.assertIn("locked-proj", message)
+        self.assertNotIn("stack trace junk", message)
+
+    def test_failed_profile_switch_notifies(self):
+        mock_notify = self._run_switch(
+            "gspot.app.activate_configuration",
+            lambda app: app._on_switch_config("staging"),
+            (False, "ERROR: Cannot activate configuration [staging]"),
+        )
+        self.assertIn("Profile Switch Failed", mock_notify.call_args[0][0])
+
+    def test_failed_account_switch_notifies(self):
+        mock_notify = self._run_switch(
+            "gspot.app.set_active_account",
+            lambda app: app._on_switch_account("ghost@corp.com"),
+            (False, "ERROR: no such account"),
+        )
+        self.assertIn("Account Switch Failed", mock_notify.call_args[0][0])
+
+    def test_successful_switch_still_confirms(self):
+        mock_notify = self._run_switch(
+            "gspot.app.set_active_project",
+            lambda app: app._on_switch_project("good-proj"),
+            (True, "Switched active project to good-proj"),
+        )
+        self.assertIn("Project Switched", mock_notify.call_args[0][0])
+
+
+class RecordingLock:
+    """An RLock stand-in that knows whether it is currently held."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._depth = 0
+
+    def __enter__(self):
+        self._lock.acquire()
+        self._depth += 1
+        return self
+
+    def __exit__(self, *exc):
+        self._depth -= 1
+        self._lock.release()
+        return False
+
+    @property
+    def held(self) -> bool:
+        return self._depth > 0
+
+
+class LockAuditingStatus(GSpotStatus):
+    """A status that records, per read of state/expiry, whether a lock was held."""
+
+    def __init__(self, *args, lock=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        object.__setattr__(self, "_audit_lock", lock)
+        object.__setattr__(self, "audited_reads", [])
+
+    def __getattribute__(self, name):
+        if name in ("state", "token_expiry_minutes"):
+            lock = object.__getattribute__(self, "_audit_lock")
+            if lock is not None:
+                object.__getattribute__(self, "audited_reads").append(lock.held)
+        return super().__getattribute__(name)
 
 
 if __name__ == "__main__":

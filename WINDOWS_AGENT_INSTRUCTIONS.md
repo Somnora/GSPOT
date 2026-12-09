@@ -65,7 +65,7 @@ python main.py --debug --status
 
 ---
 
-## 4. Build Standalone Windows Executable (`dist\GSPOT.exe`)
+## 4. Build Standalone Windows Executable (`dist\GSPOT-<version>-windows.exe`)
 
 You can build the binary using either the provided build script or PyInstaller directly:
 
@@ -81,7 +81,7 @@ pyinstaller GSPOT-Windows.spec --noconfirm --clean
 ```
 
 The resulting standalone executable will be at:
-`dist\GSPOT.exe`
+`dist\GSPOT-<version>-windows.exe`
 
 ---
 
@@ -89,11 +89,11 @@ The resulting standalone executable will be at:
 
 1. Test headless mode from the built `.exe`:
    ```powershell
-   .\dist\GSPOT.exe --status
+   .\dist\GSPOT-<version>-windows.exe --status
    ```
 2. Launch the System Tray background app:
    ```powershell
-   Start-Process .\dist\GSPOT.exe
+   Start-Process .\dist\GSPOT-<version>-windows.exe
    ```
 3. Check the Windows System Tray (bottom-right corner next to the clock, or inside the `^` overflow chevron). You should see the colored cloud icon with status tooltips and context menus.
 

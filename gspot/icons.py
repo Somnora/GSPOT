@@ -1,5 +1,7 @@
 """Dynamic GCP-Inspired High-Fidelity Cloud Silhouette Icon Generation for GSPOT."""
 
+import functools
+
 from PIL import Image, ImageChops, ImageDraw
 from gspot.config import (
     AuthState,
@@ -83,3 +85,15 @@ def create_tray_icon(state: AuthState, size: int = 64) -> Image.Image:
 
     # Downsample using Lanczos for razor-sharp antialiasing on high-DPI displays
     return img.resize((size, size), Image.Resampling.LANCZOS)
+
+
+@functools.lru_cache(maxsize=None)
+def get_tray_icon(state: AuthState, size: int = 64) -> Image.Image:
+    """
+    Returns the tray icon for a state, rendering each one only once.
+
+    create_tray_icon supersamples on a 512px canvas, which is wasted work when
+    the poller asks for the same state every few minutes. The returned image
+    is shared between callers, so treat it as read-only.
+    """
+    return create_tray_icon(state, size)

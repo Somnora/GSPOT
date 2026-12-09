@@ -26,15 +26,16 @@ if (-not (Test-Path "assets\icon.ico")) {
 }
 
 # 4. PyInstaller Compilation
-Write-Host "[4/4] Building standalone GSPOT.exe with PyInstaller..." -ForegroundColor Yellow
+Write-Host "[4/4] Building standalone GSPOT-<version>-windows.exe with PyInstaller..." -ForegroundColor Yellow
 pyinstaller GSPOT-Windows.spec --noconfirm --clean
 
-if (Test-Path "dist\GSPOT.exe") {
+$exe = Get-ChildItem "dist\GSPOT-*-windows.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($exe) {
     Write-Host ""
     Write-Host "===================================================" -ForegroundColor Green
     Write-Host "  BUILD SUCCESSFUL!" -ForegroundColor Green
-    Write-Host "  Executable location: dist\GSPOT.exe" -ForegroundColor Green
+    Write-Host "  Executable location: $($exe.FullName)" -ForegroundColor Green
     Write-Host "===================================================" -ForegroundColor Green
 } else {
-    Write-Error "Build finished without creating dist\GSPOT.exe"
+    Write-Error "Build finished without creating dist\GSPOT-<version>-windows.exe"
 }

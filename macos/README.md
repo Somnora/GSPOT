@@ -1,42 +1,27 @@
 # G-Spot for macOS
 
-Standalone Google Cloud SDK status monitor & menu bar app for macOS (Apple Silicon).
+## Install
 
-## Quick Start (Precompiled .dmg)
+Download `G-Spot-<version>.dmg` from the
+**[latest GitHub Release](https://github.com/Somnora/GSPOT/releases/latest)**, open it,
+drag **G-Spot.app** into Applications, and launch it from there. The cloud icon
+appears in the menu bar. (Version 1.0.0 crashes on launch on macOS 27; use 1.0.1 or
+newer.)
 
-1. Download the `.dmg` from the **[latest GitHub Release](https://github.com/Somnora/GSPOT/releases/latest)** (v1.0.1 or newer). The `.dmg` in this directory is the old 1.0.0 build, which crashes on launch on macOS 27.
-2. Open it and drag **G-Spot.app** into your `/Applications` folder.
-3. Launch **G-Spot** from Launchpad or Spotlight.
-4. Look for the Cloud icon in your top macOS menu bar.
+To start it at login, use **Preferences → Launch at Login** in the menu. Move the
+app to Applications first: a copy running from the disk image can't be registered.
 
----
+## Build from source
 
-## Building from Source
+The build files live at the repo root and in `scripts/`, the same ones CI uses.
+Run from the repo root:
 
-### Prerequisites
-- Python 3.9+
-- [Google Cloud SDK (`gcloud`)](https://cloud.google.com/sdk/docs/install)
-
-### Setup & Build Commands
 ```bash
-# 1. Create and activate virtual environment
-python3 -m venv .venv
-source .venv/bin/activate
-
-# 2. Install dependencies & PyInstaller
-pip install -r requirements.txt
-pip install pyinstaller
-
-# 3. Generate icon & compile .app / .dmg (run from the repo root, same as CI)
-python scripts/generate_icns.py
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt pyinstaller
+python scripts/generate_icns.py           # assets/icon.icns
 pyinstaller G-Spot.spec --noconfirm --clean
-bash scripts/build_dmg.sh
-# Output is saved to dist/G-Spot-1.0.1.dmg
+bash scripts/build_dmg.sh                 # dist/G-Spot-<version>.dmg
 ```
 
----
-
-## macOS-Specific Features
-- **Native Menu Bar App:** Integrated with macOS `NSStatusBar` via `pystray`.
-- **Native AppleScript Notifications:** Sends standard macOS system banners.
-- **Terminal.app Spawner:** Spawns `Terminal.app` to execute interactive re-authentication.
+The version comes from `gspot/__init__.py`; nothing else needs editing for a release.

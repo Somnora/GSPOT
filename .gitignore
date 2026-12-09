@@ -52,11 +52,11 @@ env/
 # Scratch & temporary artifacts
 scratch/
 
-# PyInstaller build artifacts
+# Build artifacts: released through GitHub Releases, never committed
 *.spec.bak
 *.dmg
-!macos/*.dmg
-!G-Spot-*.dmg
+*.exe
+*.zip
 assets/G-Spot.iconset/
 hn_post_gspot.md
 

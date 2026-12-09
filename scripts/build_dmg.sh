@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )/.." && pwd )"
 cd "$DIR"
@@ -7,7 +7,12 @@ cd "$DIR"
 echo "=== Packaging G-Spot into macOS .dmg ==="
 
 APP_NAME="G-Spot"
-VERSION="1.0.1"
+# Single source of truth: gspot/__init__.py.
+VERSION="$(sed -nE 's/^__version__ = "([^"]+)"/\1/p' gspot/__init__.py)"
+if [ -z "$VERSION" ]; then
+  echo "Could not read __version__ from gspot/__init__.py" >&2
+  exit 1
+fi
 DMG_NAME="${APP_NAME}-${VERSION}.dmg"
 STAGING_DIR="dist/dmg_staging"
 FINAL_DMG="dist/${DMG_NAME}"

@@ -1,42 +1,26 @@
-﻿# G-Spot for Windows
+# G-Spot for Windows
 
-Standalone Google Cloud SDK status monitor & system tray utility for Windows 10 & 11.
+## Install
 
-## Quick Start (Precompiled Binary)
+Download `GSPOT-<version>-windows.exe` from the
+**[latest GitHub Release](https://github.com/Somnora/GSPOT/releases/latest)** and run it.
+The cloud icon appears in the notification area (bottom-right near the clock, or in
+the `^` overflow menu). Left-click or right-click it for the menu.
 
-A ready-to-use standalone executable is included directly in this directory:
+To start it at login, use **Preferences → Launch at Login** in the menu. That
+registers the copy you are running, so put the `.exe` somewhere permanent first.
 
-1. Double-click **`GSPOT.exe`** (or launch from PowerShell: `Start-Process .\windows\GSPOT.exe`).
-2. Look at your Windows Taskbar tray (bottom-right near the clock, or inside the `^` overflow menu).
-3. **Left-click** or **Right-click** the Cloud icon to access the status menu, switch GCP projects, check ADC credentials, and launch Google Cloud Console.
+## Build from source
 
----
+The build files live at the repo root and in `scripts/`, the same ones CI uses.
+From the repo root in PowerShell:
 
-## Building from Source
-
-### Prerequisites
-- Python 3.9+
-- [Google Cloud SDK (`gcloud`)](https://cloud.google.com/sdk/docs/install)
-
-### Setup & Build Commands
 ```powershell
-# 1. Create and activate virtual environment
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-
-# 2. Install dependencies & PyInstaller
-pip install -r requirements.txt
-pip install pyinstaller
-
-# 3. Compile standalone GSPOT.exe
-.\windows\build_windows.bat
-# Output is saved to dist\GSPOT.exe and windows\GSPOT.exe
+.\scripts\build_windows.ps1      # or .\scripts\build_windows.bat
+# Output: dist\GSPOT-<version>-windows.exe
 ```
 
----
+The scripts create `.venv`, install `requirements.txt` and PyInstaller, and build
+`GSPOT-Windows.spec`. The version comes from `gspot/__init__.py`.
 
-## Windows-Specific Features
-- **Native Taskbar Tray Integration:** Runs in the background using lightweight Win32 APIs. Left-click or right-click instantly opens the menu.
-- **Auto-Discovery of gcloud:** Automatically locates `gcloud.cmd` in standard AppData or Program Files paths even if not on global PATH.
-- **Clean Background Polling:** All health checks and gcloud CLI calls run silently without flashing command prompt windows.
-- **Interactive Re-Auth Console:** 1-click "Connect All (User + ADC)" launches an interactive console to authenticate both user login and Application Default Credentials.
+To run from source without building: `.\scripts\run_windows.bat`.
