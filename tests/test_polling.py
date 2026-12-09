@@ -181,6 +181,9 @@ def make_app(**status_kwargs):
             # Explicit: a bare MagicMock attribute is truthy, which would make
             # every project switch also run `set-quota-project` for real.
             auto_sync_adc_quota_project=False,
+            show_menubar_countdown=False,
+            recent_projects_mru=[],
+            quick_links=[],
         )
         mock_icon.return_value = MagicMock()
         app = GSpotApp(check_interval=300)

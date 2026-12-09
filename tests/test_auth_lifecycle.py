@@ -22,6 +22,7 @@ from gspot.gcloud import (
 )
 from gspot.icons import create_tray_icon
 from gspot.notifications import NotificationManager
+from tests.helpers import isolate_config_dir
 
 # Notification tests patch the delivery seam rather than plyer: resolving
 # plyer's proxy on macOS prints an ImportError traceback (it wants pyobjus),
@@ -442,6 +443,9 @@ class TestSessionPolicyDetection(unittest.TestCase):
 class TestAppBehavior(unittest.TestCase):
     """App-level wiring: menu gating, real renewal, and persisted toggles."""
 
+    def setUp(self):
+        isolate_config_dir(self)
+
     def _make_app(self, status, settings=None):
         from gspot.app import GSpotApp
         from gspot.settings import Settings
@@ -623,6 +627,9 @@ class TestAppBehavior(unittest.TestCase):
 
 class TestSwitchActionFeedback(unittest.TestCase):
     """A failed switch used to be logged and otherwise silent."""
+
+    def setUp(self):
+        isolate_config_dir(self)
 
     def _make_app(self):
         from gspot.app import GSpotApp

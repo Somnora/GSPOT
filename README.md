@@ -24,9 +24,10 @@ G-Spot is a lightweight, cross-platform system tray application for macOS, Windo
   - Fires native OS desktop notification banners whenever authentication drops from Green to Yellow/Red — **and on the first check after launch**, since opening your laptop to a session that died overnight is the most common way this bites you.
   - Stays quiet when the cause is simply no network: G-Spot will not ask you to re-authenticate against a server it can't reach.
   - Automatically pops up an **Interactive System Modal Alert Dialog** with a 1-click `[Re-Authenticate Now]` action button when authentication is lost, immediately opening the terminal login flow.
-  - Toggleable via `Popup on Auth Loss: [ON/OFF]` with an instant preview action `Test Auth Loss Popup Now`.
+  - Toggled under **Preferences → Popup on Auth Loss**, with an instant preview action `Test Auth Loss Popup Now`.
 - **One-Click Re-Authentication:** "Connect All (User + ADC)" launches your native terminal emulator (`Terminal.app` on macOS, Command Prompt / PowerShell on Windows, or standard Linux emulators) to run `gcloud auth login && gcloud auth application-default login` interactively.
-- **Instant Project Switcher:** View recent projects and switch your active `gcloud` project directly from the tray context menu without opening a shell.
+- **Instant Project Switcher:** Switch your active `gcloud` project from the tray without opening a shell. The active project and the ones you used most recently (including switches made with `gcloud config set project`) come first, then your 25 newest projects.
+- **Time Left in the Menu Bar (macOS):** Turn on **Preferences → Show Time Left in Menu Bar** to see the credential countdown beside the icon (` 48m`, ` 2h`, ` EXP`, ` OFF`). It counts down between polls rather than only changing every few minutes.
 - **Cloud Console Launcher:** Quick-jump directly to the Cloud Console dashboard for the currently active project.
 
 ### Developer & Agent Tools (Nested Submenu)
@@ -42,13 +43,21 @@ To keep the primary tray menu lightweight and clutter-free, pro-developer utilit
   ```
   `GOOGLE_APPLICATION_CREDENTIALS` is only included when your ADC file is somewhere other than gcloud's default: pointing it at the default changes nothing for the SDKs, and a set variable shadows any later `gcloud auth application-default login`.
 - **Run Agent Health Doctor:** Runs a diagnostic scan verifying physical ADC file paths, token expiry, network reachability, the ADC credential type and quota project, gcloud service-account impersonation (`CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT`), and any conflicting environment variables (`GOOGLE_APPLICATION_CREDENTIALS`, `CLOUDSDK_AUTH_ACCESS_TOKEN`). The full report is copied to your clipboard; it doesn't fit in a notification banner.
-- **Sync ADC Quota Project to Active Project:** `gcloud config set project` moves the CLI, but Application Default Credentials keep billing and quota-checking against the quota project they were created with, which is a common cause of Vertex AI 403s and of charges landing on the wrong project. The menu item shows whether ADC is in sync and fixes it with `gcloud auth application-default set-quota-project`. Turn on **Auto-Sync ADC Quota on Project Switch** to do this every time you pick a project from Switch Project (off by default, because it needs `serviceusage.services.use` on the target project).
+- **Sync ADC Quota Project to Active Project:** `gcloud config set project` moves the CLI, but Application Default Credentials keep billing and quota-checking against the quota project they were created with, which is a common cause of Vertex AI 403s and of charges landing on the wrong project. The menu item shows whether ADC is in sync and fixes it with `gcloud auth application-default set-quota-project`. Turn on **Preferences → Auto-Sync ADC Quota on Project Switch** to do this every time you pick a project from Switch Project (off by default, because it needs `serviceusage.services.use` on the target project).
 - **Switch SDK Profile / Config:** Submenu to list and activate named `gcloud` configuration profiles (`default`, `staging`, `production`).
 - **Billing & Spend Snapshot:** Real-time visibility into project billing account linkage and status, with automatic fallback when missing billing IAM permissions.
-- **Auto-Renew Tokens:** Toggleable background watcher that performs a real non-interactive refresh (via `gcloud config config-helper --min-expiry`) when fewer than 10 minutes remain. If the refresh does not extend the token, the underlying session has expired and G-Spot says so rather than reporting a success it didn't achieve.
-- **Desktop Notifications:** Toggleable via `Desktop Notifications: [ON/OFF]` to enable or disable system notification toasts and banners when credential status changes.
-- **Popup on Auth Loss:** Toggleable via `Popup on Auth Loss: [ON/OFF]` to enable or disable the interactive modal dialog window when authentication is lost, with an instant preview action `Test Auth Loss Popup Now`.
 - **Session Policy:** Direct links to the settings that actually govern how long your credentials live. Token lifetime is not a local setting - session length for Google Cloud (which covers the `gcloud` CLI and ADC, not just the web console) is a Google Workspace admin policy, configurable between 1 and 24 hours by someone holding the Security Settings privilege. G-Spot detects whether your active account belongs to a Workspace domain and either links you to the right admin page or explains why no such policy exists for a personal account.
+
+### Preferences (Submenu)
+Every toggle shows a native checkmark, and every change applies immediately and persists:
+- **Launch at Login:** Registers G-Spot to start when you log in (see [Launch at Login](#launch-at-login)).
+- **Show Time Left in Menu Bar** (macOS): the countdown beside the icon.
+- **Check Interval:** Every 1, 2, 5, 10 or 15 minutes. A new choice also shortens the wait already in progress.
+- **Auto-Renew Tokens:** A background watcher that performs a real non-interactive refresh (via `gcloud config config-helper --min-expiry`) when the token gets close to expiring. If the refresh does not extend the token, the underlying session has expired and G-Spot says so rather than reporting a success it didn't achieve.
+- **Auto-Renew Threshold:** Renew when 5, 10 (default), 15 or 20 minutes remain. Raising it above the time currently left renews straight away.
+- **Desktop Notifications:** Enable or disable notification banners when credential status changes.
+- **Popup on Auth Loss:** Enable or disable the interactive dialog when authentication is lost, with `Test Auth Loss Popup Now` to preview it.
+- **Auto-Sync ADC Quota on Project Switch:** See *Sync ADC Quota Project* above.
 
 ---
 
@@ -258,84 +267,35 @@ refresh it — that is the normal case in the one-liner above, not an error.
 
 ---
 
-## Running G-Spot Silently on Startup
+## Launch at Login
 
-To have G-Spot run automatically in the background on system boot without showing a terminal window:
+Turn on **Preferences → Launch at Login**. G-Spot registers itself for your user
+only, with no admin rights needed:
 
-### macOS (LaunchAgent)
+| Platform | What it writes |
+| --- | --- |
+| macOS | `~/Library/LaunchAgents/com.somnora.gspot.plist` |
+| Windows | a `G-Spot` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
+| Linux | `~/.config/autostart/gspot.desktop` (respects `XDG_CONFIG_HOME`) |
 
-1. Create a LaunchAgent plist file at `~/Library/LaunchAgents/com.user.gspot.plist`:
+It registers whichever copy you are running: the app or `.exe`, a source
+checkout's `main.py` (with `pythonw.exe` on Windows, so no console window), or
+`python -m gspot` for a pip install. On macOS, move G-Spot to Applications first:
+a copy still running from the disk image is refused, because it won't be there at
+the next login. Turning the option off removes the entry and leaves the running
+copy alone. Quitting from the menu stays quit; nothing respawns it.
 
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.user.gspot</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/Users/YOUR_USERNAME/Desktop/G_Spot/.venv/bin/python</string>
-        <string>/Users/YOUR_USERNAME/Desktop/G_Spot/main.py</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>/tmp/gspot.log</string>
-    <key>StandardErrorPath</key>
-    <string>/tmp/gspot.err</string>
-</dict>
-</plist>
-```
+Only one tray copy runs at a time. A second launch logs that one is already
+running and exits, so an older manual setup can't give you two icons. If you
+followed an earlier version of this README, you can delete its entry
+(`~/Library/LaunchAgents/com.user.gspot.plist`, or your Startup-folder shortcut
+or scheduled task on Windows).
 
-2. Load and start the service:
-```bash
-launchctl load ~/Library/LaunchAgents/com.user.gspot.plist
-```
+### systemd user service (Linux, optional)
 
----
+If you'd rather have systemd supervise it, create
+`~/.config/systemd/user/gspot.service`:
 
-### Windows (Startup Folder or Task Scheduler)
-
-#### Method 1: Startup Folder Shortcut (`pythonw.exe`)
-1. Press `Win + R`, type `shell:startup`, and hit **Enter**.
-2. Right-click in the folder -> **New** -> **Shortcut**.
-3. For location, enter:
-   ```cmd
-   "C:\path\to\G_Spot\.venv\Scripts\pythonw.exe" "C:\path\to\G_Spot\main.py"
-   ```
-   *(Using `pythonw.exe` runs Python without opening a Command Prompt window).*
-4. Click **Next**, name it `G-Spot`, and click **Finish**.
-
-#### Method 2: Task Scheduler
-1. Open **Task Scheduler** -> **Create Basic Task**.
-2. Trigger: **When I log on**.
-3. Action: **Start a program**.
-4. Program: `C:\path\to\G_Spot\.venv\Scripts\pythonw.exe`
-5. Arguments: `main.py`
-6. Start in: `C:\path\to\G_Spot`
-
----
-
-### Linux (systemd user service or Autostart Desktop Entry)
-
-#### Method 1: Desktop Autostart (`~/.config/autostart`)
-Create `~/.config/autostart/gspot.desktop`:
-```ini
-[Desktop Entry]
-Type=Application
-Name=G-Spot
-Comment=Google Status, Project, & Optimization Tool
-Exec=/path/to/G_Spot/.venv/bin/python /path/to/G_Spot/main.py
-Hidden=false
-NoDisplay=false
-X-GNOME-Autostart-enabled=true
-```
-
-#### Method 2: Systemd User Service
-1. Create `~/.config/systemd/user/gspot.service`:
 ```ini
 [Unit]
 Description=G-Spot Background Tray Service
@@ -343,15 +303,15 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-WorkingDirectory=/path/to/G_Spot
-ExecStart=/path/to/G_Spot/.venv/bin/python main.py
-Restart=always
+ExecStart=/path/to/G_Spot/.venv/bin/python /path/to/G_Spot/main.py
+# on-failure, not always: choosing Quit from the menu should stay quit.
+Restart=on-failure
 RestartSec=5
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 ```
-2. Enable and start:
+
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now gspot.service

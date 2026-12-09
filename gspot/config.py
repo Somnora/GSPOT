@@ -1,5 +1,6 @@
 """Configuration, State Enums, and Constants for G-Spot."""
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -28,6 +29,20 @@ SUBPROCESS_TIMEOUT_SECONDS = 15
 
 # Renew when the access token has fewer than this many minutes left.
 DEFAULT_AUTO_RENEW_THRESHOLD_MINUTES = 10
+
+# Choices offered by the tray's Check Interval and Auto-Renew Threshold
+# submenus. Other values (from --interval or a hand-edited config) still work
+# and show up as "Custom".
+CHECK_INTERVAL_PRESETS_SECONDS = (60, 120, 300, 600, 900)
+AUTO_RENEW_THRESHOLD_PRESETS_MINUTES = (5, 10, 15, 20)
+
+# Switch Project lists this many projects, newest first...
+RECENT_PROJECTS_LIMIT = 25
+# ...after the active project and this many you used most recently.
+PROJECT_MRU_LIMIT = 8
+
+# How often the macOS menu bar countdown is redrawn between polls.
+COUNTDOWN_TICK_SECONDS = 30
 
 # Projects/configs/billing are refreshed this many polls apart rather than
 # every poll; at the 5-minute default that is roughly every 30 minutes.
@@ -170,6 +185,34 @@ class GSpotStatus:
         """
         project = self.valid_project_id
         return bool(project and self.adc_quota_project and self.adc_quota_project != project)
+
+    def menubar_countdown(self, now: Optional[datetime] = None) -> str:
+        """
+        Short text for beside the macOS menu bar icon: " 48m", " 2h", " EXP" or " OFF".
+
+        The minutes count down from the last poll using wall-clock time, so the
+        text stays honest between polls (and across sleep, since token expiry
+        is wall-clock too). Empty while searching or when expiry is unknown.
+        """
+        if self.state == AuthState.OFFLINE:
+            return " OFF"
+        if self.state == AuthState.RED:
+            return " EXP"
+        if self.state == AuthState.SEARCHING or self.token_expiry_minutes is None:
+            return ""
+
+        minutes = float(self.token_expiry_minutes)
+        if self.last_checked is not None:
+            elapsed = ((now or datetime.now()) - self.last_checked).total_seconds()
+            minutes -= max(0.0, elapsed) / 60
+        # Rounded up: the poll already floored the expiry to whole minutes, so
+        # flooring again would show 47m a moment after the menu said 48m.
+        left = math.ceil(minutes)
+        if left <= 0:
+            return " EXP"
+        if left < 60:
+            return f" {left}m"
+        return f" {left // 60}h"
 
     @property
     def tooltip(self) -> str:

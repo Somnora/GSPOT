@@ -11,7 +11,7 @@ import os
 import sys
 import tempfile
 from dataclasses import asdict, dataclass, field, fields
-from typing import List
+from typing import List, Optional
 
 from gspot.config import (
     DEFAULT_AUTO_RENEW_THRESHOLD_MINUTES,
@@ -20,6 +20,8 @@ from gspot.config import (
     GCP_QUICK_LINKS,
     MAX_CHECK_INTERVAL_SECONDS,
     MIN_CHECK_INTERVAL_SECONDS,
+    PROJECT_MRU_LIMIT,
+    normalize_project_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -55,6 +57,10 @@ class Settings:
     quick_links: List[str] = field(default_factory=lambda: list(DEFAULT_QUICK_LINKS))
     # Also point ADC's quota project at a project picked from Switch Project.
     auto_sync_adc_quota_project: bool = False
+    # macOS only: show time left (" 48m") beside the menu bar icon.
+    show_menubar_countdown: bool = False
+    # Projects most recently active, newest first; pinned atop Switch Project.
+    recent_projects_mru: List[str] = field(default_factory=list)
 
     @classmethod
     def load(cls) -> "Settings":
@@ -94,6 +100,7 @@ class Settings:
         self.notifications_enabled = bool(self.notifications_enabled)
         self.popup_alerts_enabled = bool(self.popup_alerts_enabled)
         self.auto_sync_adc_quota_project = bool(self.auto_sync_adc_quota_project)
+        self.show_menubar_countdown = bool(self.show_menubar_countdown)
 
         try:
             interval = int(self.check_interval_seconds)
@@ -119,6 +126,31 @@ class Settings:
                     seen.add(item)
                     filtered.append(item)
             self.quick_links = filtered
+
+        mru: List[str] = []
+        if isinstance(self.recent_projects_mru, list):
+            for item in self.recent_projects_mru:
+                project = normalize_project_id(item) if isinstance(item, str) else None
+                if project and project not in mru:
+                    mru.append(project)
+        self.recent_projects_mru = mru[:PROJECT_MRU_LIMIT]
+
+    def remember_project(self, project_id: Optional[str]) -> bool:
+        """
+        Moves project_id to the front of recent_projects_mru.
+
+        Returns True when the list changed (and so is worth saving). Placeholders
+        like "N/A" are ignored.
+        """
+        project = normalize_project_id(project_id)
+        if not project:
+            return False
+        current = list(self.recent_projects_mru)
+        updated = ([project] + [p for p in current if p != project])[:PROJECT_MRU_LIMIT]
+        if updated == current:
+            return False
+        self.recent_projects_mru = updated
+        return True
 
     def save(self) -> bool:
         """

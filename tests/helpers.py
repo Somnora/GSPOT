@@ -1,7 +1,26 @@
 """Shared fixtures for the G-Spot test suite (not a test module itself)."""
 
+import tempfile
+import unittest
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
+from unittest.mock import patch
+
+
+def isolate_config_dir(testcase: unittest.TestCase) -> str:
+    """
+    Points G-Spot's config dir at a fresh temp dir for one test.
+
+    For any test whose app uses a real Settings object: a poll remembers the
+    active project and a toggle saves, and without this both would write the
+    developer's real ~/.config/gspot/config.json.
+    """
+    tmp = tempfile.TemporaryDirectory()
+    testcase.addCleanup(tmp.cleanup)
+    patcher = patch("gspot.settings.get_config_dir", return_value=tmp.name)
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+    return tmp.name
 
 
 def iso_in(minutes: int) -> str:

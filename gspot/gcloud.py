@@ -20,6 +20,7 @@ from gspot.config import (
     CONNECTIVITY_PROBE_PORT,
     CONNECTIVITY_PROBE_TIMEOUT_SECONDS,
     DEFAULT_AUTO_RENEW_THRESHOLD_MINUTES,
+    RECENT_PROJECTS_LIMIT,
     SLOW_CALL_REFRESH_EVERY_N_POLLS,
     GSpotStatus,
     SUBPROCESS_TIMEOUT_SECONDS,
@@ -425,15 +426,16 @@ def set_active_account(account: str) -> Tuple[bool, str]:
     return False, stderr or stdout or f"Failed to set account {account}"
 
 
-def list_recent_projects(limit: int = 5) -> List[Tuple[str, str]]:
+def list_recent_projects(limit: int = RECENT_PROJECTS_LIMIT) -> List[Tuple[str, str]]:
     """
-    Lists recent GCP projects available to the authenticated account.
+    Lists the account's most recently created GCP projects, newest first.
 
     Parsed from JSON rather than split on whitespace, so a display name with
     tabs or odd spacing can't bleed into the project ID.
     """
     code, stdout, _ = run_gcloud_command([
         "projects", "list",
+        "--sort-by=~createTime",
         f"--limit={limit}",
         "--format=json(projectId,name)",
     ])
@@ -836,7 +838,7 @@ def _fetch_slow_values(
     # needs to do, so they are listed regardless of auth.
     calls: Dict[str, Callable[[], Any]] = {"configurations": list_configurations}
     if authed:
-        calls["recent_projects"] = lambda: list_recent_projects(limit=5)
+        calls["recent_projects"] = list_recent_projects
         calls["billing"] = lambda: get_billing_snapshot(project)
     results = _run_parallel(calls)
     recent = results.get("recent_projects", [])
