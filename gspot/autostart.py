@@ -3,6 +3,8 @@ an XDG autostart entry on Linux.
 
 Only per-user locations are touched, so no admin rights are needed. Enabling
 writes the entry for the next login; it does not start a second copy now.
+On macOS, launchd also restarts G-Spot if it dies unexpectedly (non-zero exit
+or a signal); Quit from the menu exits 0 and stays quit.
 Disabling removes the entry and leaves the running copy alone (on macOS it
 deliberately doesn't `launchctl bootout`, which would kill this process when
 launchd started it).
@@ -98,8 +100,10 @@ def launch_agent_plist(argv: List[str]) -> bytes:
         "Label": LAUNCH_AGENT_LABEL,
         "ProgramArguments": list(argv),
         "RunAtLoad": True,
-        # Quitting from the menu means quit: don't respawn.
-        "KeepAlive": False,
+        # Restart after a crash or after macOS kills it, but not after Quit
+        # from the menu (exit 0). A second copy that finds one already running
+        # also exits 0, so this never fights the single-instance lock.
+        "KeepAlive": {"SuccessfulExit": False},
         "ProcessType": "Interactive",
         # A menu bar app needs a GUI login session, not an SSH one.
         "LimitLoadToSessionType": "Aqua",

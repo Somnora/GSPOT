@@ -182,6 +182,7 @@ def make_app(**status_kwargs):
             # every project switch also run `set-quota-project` for real.
             auto_sync_adc_quota_project=False,
             show_menubar_countdown=False,
+            notify_on_auto_renew=False,
             recent_projects_mru=[],
             quick_links=[],
         )

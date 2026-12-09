@@ -91,6 +91,12 @@ app = BUNDLE(
         'CFBundleShortVersionString': VERSION,
         'LSUIElement': True,
         'NSHighResolutionCapable': True,
+        # A menu bar app has no windows, which is what automatic termination
+        # looks for; macOS 27 was quietly ending it. Also opt out of sudden
+        # termination and App Nap, which froze the poller for minutes.
+        'NSSupportsAutomaticTermination': False,
+        'NSSupportsSuddenTermination': False,
+        'NSAppSleepDisabled': True,
         'NSHumanReadableCopyright': 'Copyright © 2026 Somnora. MIT License.',
         # Shown in the Automation permission prompt. G-Spot scripts Terminal
         # (or iTerm) to run the gcloud sign-in, and System Events to show

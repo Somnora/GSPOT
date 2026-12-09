@@ -400,7 +400,8 @@ class TestEnvExport(unittest.TestCase):
         app = make_app(active_project="p-1", adc_file_path="/elsewhere/key.json")
         with patch("gspot.app.default_export_shell", return_value="powershell"), \
              patch("gspot.app.copy_to_clipboard", return_value=True) as copy, \
-             patch.object(app.notifier, "send_notification") as notify:
+             patch.object(app.notifier, "send_notification") as notify, \
+             patch.object(app, "_run_in_background", side_effect=lambda fn, name: fn()):
             app._on_copy_agent_env(None, None)
         self.assertIn('$env:GOOGLE_CLOUD_PROJECT = "p-1"', copy.call_args[0][0])
         self.assertIn("PowerShell", notify.call_args[0][1])

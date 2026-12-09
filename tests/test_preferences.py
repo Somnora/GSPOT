@@ -527,7 +527,8 @@ class TestMacLaunchAgent(AutostartSandbox):
         self.assertEqual(plist["Label"], "com.somnora.gspot")
         self.assertEqual(plist["ProgramArguments"], ["/Applications/G-Spot.app/Contents/MacOS/G-Spot"])
         self.assertIs(plist["RunAtLoad"], True)
-        self.assertIs(plist["KeepAlive"], False)
+        # Restarted after a crash or a kill, but Quit (exit 0) stays quit.
+        self.assertEqual(plist["KeepAlive"], {"SuccessfulExit": False})
         self.assertEqual(plist["LimitLoadToSessionType"], "Aqua")
         self.assertTrue(autostart.is_enabled())
 

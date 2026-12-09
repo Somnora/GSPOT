@@ -57,6 +57,7 @@ Every toggle shows a native checkmark, and every change applies immediately and 
 - **Check Interval:** Every 1, 2, 5, 10 or 15 minutes. A new choice also shortens the wait already in progress.
 - **Auto-Renew Tokens:** A background watcher that performs a real non-interactive refresh (via `gcloud config config-helper --min-expiry`) when the token gets close to expiring. If the refresh does not extend the token, the underlying session has expired and G-Spot says so rather than reporting a success it didn't achieve.
 - **Auto-Renew Threshold:** Renew when 5, 10 (default), 15 or 20 minutes remain. Raising it above the time currently left renews straight away.
+- **Notify on Auto-Renew:** Off by default, so routine renewals (about one an hour) are only logged. A renewal that fails always notifies, once per expiring session rather than at every poll.
 - **Desktop Notifications:** Enable or disable notification banners when credential status changes.
 - **Popup on Auth Loss:** Enable or disable the interactive dialog when authentication is lost, with `Test Auth Loss Popup Now` to preview it.
 - **Auto-Sync ADC Quota on Project Switch:** See *Sync ADC Quota Project* above.
@@ -297,7 +298,8 @@ checkout's `main.py` (with `pythonw.exe` on Windows, so no console window), or
 `python -m gspot` for a pip install. On macOS, move G-Spot to Applications first:
 a copy still running from the disk image is refused, because it won't be there at
 the next login. Turning the option off removes the entry and leaves the running
-copy alone. Quitting from the menu stays quit; nothing respawns it.
+copy alone. On macOS, launchd restarts G-Spot if it crashes or is killed, but
+choosing Quit from the menu stays quit.
 
 Only one tray copy runs at a time. A second launch logs that one is already
 running and exits, so an older manual setup can't give you two icons. If you
@@ -392,6 +394,15 @@ Preferences you set from the tray menu (auto-renew, popup alerts, check interval
 The file is written atomically and is safe to edit by hand; out-of-range or malformed values fall
 back to defaults rather than preventing startup. `--interval` overrides the saved value for a
 single run without rewriting it.
+
+The tray logs to `gspot.log` in the same directory (rotated at 2 MB, three old copies kept).
+Each start, each stop and its cause (Quit, `SIGTERM`, `SIGHUP`) and each renewal is recorded
+with a date and time. If G-Spot is gone from the menu bar and the log just stops, with no stop
+line, the process was killed outright (for example `SIGKILL`), which no program can log.
+
+On macOS the app opts out of automatic termination, sudden termination and App Nap (in its
+Info.plist and at runtime), since a menu bar app with no windows is exactly what macOS looks
+for when reclaiming apps, and App Nap could freeze the poller for minutes.
 
 ---
 

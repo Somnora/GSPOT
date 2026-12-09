@@ -492,9 +492,11 @@ class TestAppBehavior(unittest.TestCase):
              patch.object(app, "_run_check") as mock_check:
             app._maybe_auto_renew()
 
-        self.assertTrue(mock_renew.called)
+        # Default threshold 10, plus the rounding buffer.
+        mock_renew.assert_called_once_with(threshold_minutes=12)
         self.assertEqual(app.status.token_expiry_minutes, 58)
-        self.assertIn("Token Renewed", mock_notify.call_args[0][0])
+        # Routine success is quiet by default (Notify on Auto-Renew is off).
+        mock_notify.assert_not_called()
         # A successful renewal re-reads status straight away, without
         # re-entering auto-renew.
         mock_check.assert_called_once_with(allow_auto_renew=False)

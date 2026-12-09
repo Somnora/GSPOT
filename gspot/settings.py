@@ -57,6 +57,9 @@ class Settings:
     quick_links: List[str] = field(default_factory=lambda: list(DEFAULT_QUICK_LINKS))
     # Also point ADC's quota project at a project picked from Switch Project.
     auto_sync_adc_quota_project: bool = False
+    # Banner on every successful auto-renewal. Off by default: with hour-long
+    # tokens that is a banner every ~50 minutes. Failures always notify.
+    notify_on_auto_renew: bool = False
     # macOS only: show time left (" 48m") beside the menu bar icon.
     show_menubar_countdown: bool = False
     # Projects most recently active, newest first; pinned atop Switch Project.
@@ -101,6 +104,7 @@ class Settings:
         self.popup_alerts_enabled = bool(self.popup_alerts_enabled)
         self.auto_sync_adc_quota_project = bool(self.auto_sync_adc_quota_project)
         self.show_menubar_countdown = bool(self.show_menubar_countdown)
+        self.notify_on_auto_renew = bool(self.notify_on_auto_renew)
 
         try:
             interval = int(self.check_interval_seconds)

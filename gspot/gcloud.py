@@ -105,6 +105,26 @@ def _locate_gcloud_binary() -> Optional[str]:
     return None
 
 
+# Timeouts seen per thread. Each auth check runs on its own worker thread, so
+# fetch_full_status can tell "gcloud was too slow to answer" (common right
+# after wake, while DNS comes back) from "gcloud said the credential is bad",
+# without counting timeouts from unrelated calls running at the same time.
+_thread_timeouts = threading.local()
+
+
+def _timeouts_on_this_thread() -> int:
+    return getattr(_thread_timeouts, "count", 0)
+
+
+def _with_timeout_flag(fn: Callable[[], Any]) -> Callable[[], Tuple[Any, bool]]:
+    """Wraps fn to return (result, whether a gcloud call it made timed out)."""
+    def run() -> Tuple[Any, bool]:
+        before = _timeouts_on_this_thread()
+        result = fn()
+        return result, _timeouts_on_this_thread() > before
+    return run
+
+
 def run_gcloud_command(args: List[str], timeout: int = SUBPROCESS_TIMEOUT_SECONDS) -> Tuple[int, str, str]:
     """
     Executes a gcloud command safely with timeouts and no window popup on Windows.
@@ -132,6 +152,7 @@ def run_gcloud_command(args: List[str], timeout: int = SUBPROCESS_TIMEOUT_SECOND
         return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
     except subprocess.TimeoutExpired:
         logger.warning("gcloud command timed out: %s", " ".join(cmd))
+        _thread_timeouts.count = _timeouts_on_this_thread() + 1
         return -2, "", f"Command timed out after {timeout} seconds"
     except Exception as e:
         logger.error("Failed to run gcloud command %s: %s", " ".join(cmd), str(e))
@@ -860,10 +881,11 @@ def _fetch_slow_values(
 
 def _resolve_core_values(
     helper: Optional[Dict[str, Any]],
-) -> Tuple[str, str, bool, Optional[int]]:
+) -> Tuple[str, str, bool, Optional[int], bool]:
     """
-    Returns (project, account, user_auth, expiry_minutes) from config-helper
-    output, running the single-purpose commands only for what it didn't give.
+    Returns (project, account, user_auth, expiry_minutes, user_check_timed_out)
+    from config-helper output, running the single-purpose commands only for
+    what it didn't give.
     """
     project: Optional[str] = None
     account: Optional[str] = None
@@ -883,7 +905,7 @@ def _resolve_core_values(
     if account is None:
         fallbacks["account"] = get_active_account
     if user_auth is None:
-        fallbacks["user"] = check_user_auth
+        fallbacks["user"] = _with_timeout_flag(check_user_auth)
     if fallbacks:
         logger.debug("config-helper omitted %s; asking gcloud directly", ", ".join(fallbacks))
     results = _run_parallel(fallbacks)
@@ -892,14 +914,15 @@ def _resolve_core_values(
         project = results["project"]
     if "account" in results:
         account = results["account"]
+    user_check_timed_out = False
     if "user" in results:
-        user_auth = results["user"][0]
+        (user_auth, _), user_check_timed_out = results["user"]
         if user_auth and helper is None:
             # config-helper failed but a token came back anyway, so the
             # failure was transient: give the expiry read one more go.
             expiry = get_credential_expiry_minutes()
 
-    return project, account, bool(user_auth), expiry
+    return project, account, bool(user_auth), expiry, user_check_timed_out
 
 
 def fetch_full_status(
@@ -936,15 +959,21 @@ def fetch_full_status(
 
     # Round one: everything that doesn't depend on anything else, in parallel.
     first_round: Dict[str, Callable[[], Any]] = {
-        "helper": _run_config_helper,
-        "adc": check_adc_auth,
+        "helper": _with_timeout_flag(_run_config_helper),
+        "adc": _with_timeout_flag(check_adc_auth),
     }
     if include_slow:
         first_round["accounts"] = list_accounts
     first = _run_parallel(first_round)
 
-    adc_auth = first["adc"][0]
-    project, account, user_auth, expiry_minutes = _resolve_core_values(first["helper"])
+    helper, helper_timed_out = first["helper"]
+    (adc_auth, _), adc_timed_out = first["adc"]
+    project, account, user_auth, expiry_minutes, user_timed_out = _resolve_core_values(helper)
+    # Only a check that *failed* by timing out counts; a slow call that still
+    # answered, or a helper timeout the fallback recovered from, does not.
+    auth_check_timed_out = (adc_timed_out and not adc_auth) or (
+        (helper_timed_out or user_timed_out) and not user_auth
+    )
     authed = user_auth or adc_auth
     if not authed:
         expiry_minutes = None
@@ -998,6 +1027,7 @@ def fetch_full_status(
         error_message=_error_message_for(state),
         gcloud_installed=True,
         network_reachable=network_reachable,
+        auth_check_timed_out=auth_check_timed_out,
     )
 
 

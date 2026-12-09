@@ -16,6 +16,8 @@ from gspot import autostart
 from gspot.clipboard import copy_to_clipboard
 from gspot.config import (
     ACCESS_CONTEXT_MANAGER_SESSION_URL,
+    AUTH_TIMEOUT_RETRY_DELAY_SECONDS,
+    AUTO_RENEW_BUFFER_MINUTES,
     AUTO_RENEW_THRESHOLD_PRESETS_MINUTES,
     AuthState,
     CHECK_INTERVAL_PRESETS_SECONDS,
@@ -25,11 +27,14 @@ from gspot.config import (
     GCP_CONSOLE_URL,
     GCP_QUICK_LINKS,
     GSpotStatus,
+    MACOS_ACTIVITY_REASON,
     REAUTH_BURST_INTERVAL_SECONDS,
     REAUTH_BURST_TIMEOUT_SECONDS,
     SESSION_REAUTH_DOCS_URL,
+    STATUS_ITEM_AUTOSAVE_NAME,
     WAKE_DETECT_SLICE_SECONDS,
     WAKE_JUMP_TOLERANCE_SECONDS,
+    WAKE_SETTLE_SECONDS,
     WORKSPACE_SESSION_CONTROL_URL,
 )
 from gspot.gcloud import (
@@ -144,6 +149,12 @@ def _patch_pystray_retina() -> None:
 _NS_IMAGE_ONLY = 1
 _NS_IMAGE_LEFT = 2
 
+# NSActivityUserInitiatedAllowingIdleSystemSleep: NSActivityUserInitiated
+# (0x00FFFFFF) minus NSActivityIdleSystemSleepDisabled (1 << 20). Keeps App
+# Nap off for the poller without stopping the Mac from idle-sleeping. Used
+# only if Foundation doesn't export the named constant.
+_NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP = 0x00EFFFFF
+
 
 def _format_interval(seconds: int) -> str:
     """60 -> "1 minute", 300 -> "5 minutes", 45 -> "45 seconds"."""
@@ -227,6 +238,14 @@ class GSpotApp:
         # Read once, then kept in step by the toggle: the menu is rebuilt
         # often, and this reads the filesystem (or the registry on Windows).
         self._launch_at_login = self._read_launch_at_login()
+        # Renewal problems already announced this session ("user", "adc"), so
+        # a dying session gets one banner instead of one per poll.
+        self._renewal_alerts_sent = set()
+        # macOS activity assertion keeping App Nap off; held until quit, since
+        # dropping the last reference to it ends the activity.
+        self._activity_token = None
+        # Set when a SIGTERM/SIGHUP stopped the tray, for the exit code.
+        self.exit_signal: Optional[int] = None
 
         # Baseline for the rebuild guard in _update_ui.
         self._last_menu_signature = self._menu_signature()
@@ -472,6 +491,12 @@ class GSpotApp:
                 Menu(*self._build_threshold_items()),
                 enabled=settings.auto_renew_enabled,
             ),
+            MenuItem(
+                "Notify on Auto-Renew",
+                self._on_toggle_notify_on_auto_renew,
+                checked=lambda item: settings.notify_on_auto_renew,
+                enabled=settings.auto_renew_enabled,
+            ),
             Menu.SEPARATOR,
             MenuItem(
                 "Desktop Notifications",
@@ -714,6 +739,7 @@ class GSpotApp:
             s.adc_file_exists,
             self.settings.auto_sync_adc_quota_project,
             self.settings.show_menubar_countdown,
+            self.settings.notify_on_auto_renew,
             self.settings.auto_renew_threshold_minutes,
             tuple(self.settings.recent_projects_mru),
             self.check_interval,
@@ -825,6 +851,14 @@ class GSpotApp:
 
         try:
             new_status = fetch_full_status(force_slow_refresh=force_slow_refresh)
+            if self._timed_out_after_green(new_status):
+                logger.info(
+                    "An auth check timed out (status would be %s); re-checking in %ss "
+                    "before believing it.",
+                    new_status.state.value, AUTH_TIMEOUT_RETRY_DELAY_SECONDS,
+                )
+                if not self._stop_event.wait(AUTH_TIMEOUT_RETRY_DELAY_SECONDS):
+                    new_status = fetch_full_status(force_slow_refresh=False)
             with self._lock:
                 notifications_enabled = self.settings.notifications_enabled
                 popup_enabled = self.settings.popup_alerts_enabled
@@ -843,6 +877,8 @@ class GSpotApp:
                 # Also catches projects switched outside G-Spot, so the
                 # menu's "recent" group is what you actually use.
                 self._remember_project(new_status.valid_project_id)
+                if self._is_healthy(new_status):
+                    self._renewal_alerts_sent.clear()
                 self._update_ui()
 
             if allow_auto_renew:
@@ -855,6 +891,32 @@ class GSpotApp:
                 self.status.state = AuthState.RED
                 self.status.error_message = str(e)
                 self._update_ui()
+
+    def _timed_out_after_green(self, status: GSpotStatus) -> bool:
+        """True when a green status just degraded only because gcloud timed out."""
+        return (
+            status.auth_check_timed_out
+            and status.state in (AuthState.YELLOW, AuthState.RED)
+            and self.previous_state == AuthState.GREEN
+        )
+
+    def _is_healthy(self, status: GSpotStatus) -> bool:
+        """Green with more time left than the auto-renew threshold."""
+        return (
+            status.state == AuthState.GREEN
+            and status.token_expiry_minutes is not None
+            and status.token_expiry_minutes > self.settings.auto_renew_threshold_minutes
+        )
+
+    def _alert_renewal_problem(self, kind: str, title: str, message: str) -> None:
+        """Notifies about a renewal problem once per session, then only logs it."""
+        with self._lock:
+            already_sent = kind in self._renewal_alerts_sent
+            self._renewal_alerts_sent.add(kind)
+        if already_sent:
+            logger.info("%s (already notified for this session; not repeating the banner)", title)
+            return
+        self.notifier.send_notification(title, message)
 
     def _maybe_auto_renew(self) -> None:
         """
@@ -869,6 +931,7 @@ class GSpotApp:
         with self._lock:
             enabled = self.settings.auto_renew_enabled
             threshold = self.settings.auto_renew_threshold_minutes
+            notify_success = self.settings.notify_on_auto_renew
             remaining = self.status.token_expiry_minutes
             state = self.status.state
 
@@ -880,10 +943,14 @@ class GSpotApp:
             return
 
         logger.info("Token expiring soon (~%dm). Attempting renewal...", remaining)
-        result = renew_credentials(threshold_minutes=threshold)
+        # Ask for a little more than the threshold: the expiry is floored to
+        # whole minutes, so "10m" can be 10m25s, and asking gcloud for 10m
+        # would refresh nothing and read as a failed renewal.
+        result = renew_credentials(threshold_minutes=threshold + AUTO_RENEW_BUFFER_MINUTES)
 
         if not result.user_renewed:
-            self.notifier.send_notification(
+            self._alert_renewal_problem(
+                "user",
                 "G-Spot: Renewal Failed",
                 "Your session has likely expired. Use Connect All to sign in again.",
             )
@@ -895,12 +962,23 @@ class GSpotApp:
             self._update_ui()
 
         if result.renewed:
-            self.notifier.send_notification(
-                "G-Spot: Token Renewed",
-                f"Credentials refreshed automatically (~{result.minutes_after}m remaining).",
-            )
+            with self._lock:
+                self._renewal_alerts_sent.clear()
+            if notify_success:
+                self.notifier.send_notification(
+                    "G-Spot: Token Renewed",
+                    f"Credentials refreshed automatically (~{result.minutes_after}m remaining).",
+                )
+            else:
+                logger.info(
+                    "Token renewed (~%sm remaining); no banner (Notify on Auto-Renew is off).",
+                    result.minutes_after,
+                )
         else:
-            self.notifier.send_notification(
+            with self._lock:
+                self._renewal_alerts_sent.discard("user")
+            self._alert_renewal_problem(
+                "adc",
                 "G-Spot: ADC Not Renewed",
                 f"User credentials refreshed (~{result.minutes_after}m), but "
                 "Application Default Credentials could not be. Use Connect All.",
@@ -941,10 +1019,14 @@ class GSpotApp:
             if drift > WAKE_JUMP_TOLERANCE_SECONDS:
                 logger.info(
                     "Wall clock jumped ~%ds during a %ds wait; treating as "
-                    "resume from suspend and re-checking now.",
-                    int(drift), int(slice_seconds),
+                    "resume from suspend and re-checking in %ss.",
+                    int(drift), int(slice_seconds), WAKE_SETTLE_SECONDS,
                 )
-                return False, True
+                # Let Wi-Fi and DNS come back first: checking the instant the
+                # lid opens timed gcloud out into a false "auth expired" alert.
+                # A refresh click or Quit cuts the pause short.
+                signaled = self._refresh_event.wait(timeout=WAKE_SETTLE_SECONDS)
+                return signaled, True
 
         return False, False
 
@@ -1113,6 +1195,25 @@ class GSpotApp:
         self.notifier.send_notification(title, message, force=not ok)
         self._update_ui()
 
+    def _on_toggle_notify_on_auto_renew(self, icon=None, item=None) -> None:
+        """Toggles the banner on routine successful renewals (failures always notify)."""
+        with self._lock:
+            self.settings.notify_on_auto_renew = not self.settings.notify_on_auto_renew
+            saved = self.settings.save()
+        if not saved:
+            self.notifier.send_notification(
+                "G-Spot: Preference Not Saved",
+                "Notify on Auto-Renew changed for now, but could not be saved.",
+            )
+        self._update_ui()
+
+    def _run_in_background(self, fn: Callable[[], None], name: str) -> None:
+        """
+        Runs fn on a daemon thread. Menu callbacks use it for anything that
+        spawns a process (pbcopy, gcloud), so the Cocoa run loop never waits.
+        """
+        threading.Thread(target=fn, daemon=True, name=name).start()
+
     def _on_toggle_countdown(self, icon=None, item=None) -> None:
         """Toggles the time-left text beside the macOS menu bar icon."""
         with self._lock:
@@ -1173,22 +1274,26 @@ class GSpotApp:
 
     def _on_copy_agent_env(self, icon, item) -> None:
         """Copies the agent env vars, in this OS's shell syntax, to the clipboard."""
-        shell = default_export_shell()
-        env_text = generate_agent_env_export(
-            self.status.active_project, self.status.adc_file_path, shell=shell
-        )
-        success = copy_to_clipboard(env_text)
-        if success:
-            syntax = "PowerShell" if shell == "powershell" else "Shell"
-            self.notifier.send_notification(
-                "G-Spot: Agent Env Copied",
-                f"{syntax} env vars for project '{self.status.active_project}' copied to clipboard."
-            )
-        else:
-            self.notifier.send_notification(
-                "G-Spot: Clipboard Error",
-                "Could not access system clipboard."
-            )
+        with self._lock:
+            project = self.status.active_project
+            adc_path = self.status.adc_file_path
+
+        def task() -> None:
+            shell = default_export_shell()
+            env_text = generate_agent_env_export(project, adc_path, shell=shell)
+            if copy_to_clipboard(env_text):
+                syntax = "PowerShell" if shell == "powershell" else "Shell"
+                self.notifier.send_notification(
+                    "G-Spot: Agent Env Copied",
+                    f"{syntax} env vars for project '{project}' copied to clipboard."
+                )
+            else:
+                self.notifier.send_notification(
+                    "G-Spot: Clipboard Error",
+                    "Could not access system clipboard."
+                )
+
+        self._run_in_background(task, "gspot-copy-env")
 
     def _on_run_health_doctor(self, icon, item) -> None:
         """
@@ -1198,7 +1303,13 @@ class GSpotApp:
         auto-dismisses it, which made the most useful output in the app the
         hardest to actually read. The toast now confirms, the clipboard carries.
         """
-        doctor_res = run_agent_health_doctor(self.status)
+        with self._lock:
+            status = self.status
+        self._run_in_background(lambda: self._health_doctor_report(status), "gspot-doctor")
+
+    def _health_doctor_report(self, status: GSpotStatus) -> None:
+        """Builds the doctor report, copies it, and confirms with a banner."""
+        doctor_res = run_agent_health_doctor(status)
 
         label_width = max(len(k) for k in doctor_res)
         lines = [f"G-Spot Agent Health Doctor - {datetime.now():%Y-%m-%d %H:%M:%S}", ""]
@@ -1211,7 +1322,7 @@ class GSpotApp:
 
         quota_warning = (
             "ADC quota project does not match the active project!\n"
-            if self.status.adc_quota_drift else ""
+            if status.adc_quota_drift else ""
         )
         if copy_to_clipboard(report):
             message = (
@@ -1367,15 +1478,90 @@ class GSpotApp:
         self._refresh_event.set()
 
     def _on_quit(self, icon, item) -> None:
-        """Cleans up threads and stops the tray application."""
-        logger.info("Quitting G-Spot...")
+        """Menu action: stops the tray; the process then exits 0."""
+        logger.info("Quitting G-Spot (from the menu)...")
+        self._shutdown()
+
+    def stop_for_signal(self, signum: int) -> None:
+        """
+        Stops the tray after SIGTERM/SIGHUP. Safe to call from any thread.
+
+        The CLI then exits non-zero, so a launchd job with KeepAlive
+        SuccessfulExit=false restarts G-Spot, while Quit (exit 0) stays quit.
+        """
+        self.exit_signal = signum
+        self._shutdown()
+
+    def _shutdown(self) -> None:
+        """Stops polling and any post-login burst, ends the activity, stops the tray."""
         self._stop_event.set()
         self._refresh_event.set()
         with self._lock:
             burst = self._reauth_cancel
         if burst is not None:
             burst.set()
-        self.icon.stop()
+        self._end_macos_activity()
+        _call_on_main_thread(self.icon.stop)
+
+    def _configure_macos_lifecycle(self) -> None:
+        """
+        Keeps macOS from quietly ending or freezing the tray. Main thread, once.
+
+        A menu bar app has no windows, which is exactly what automatic
+        termination looks for, and App Nap can freeze the poller for minutes.
+        This opts out of automatic and sudden termination, holds an activity
+        assertion against App Nap that still lets the Mac idle-sleep, and gives
+        the status item an autosave name so a Cmd-dragged position persists.
+        Each step is independent: one failing must not stop the tray.
+        """
+        if sys.platform != "darwin":
+            return
+        try:
+            import Foundation
+        except ImportError:
+            logger.warning("Foundation unavailable; macOS lifecycle settings not applied.")
+            return
+
+        info = Foundation.NSProcessInfo.processInfo()
+        try:
+            info.disableAutomaticTermination_(MACOS_ACTIVITY_REASON)
+            info.disableSuddenTermination()
+        except Exception as e:
+            logger.warning("Could not opt out of automatic/sudden termination: %s", e)
+
+        options = getattr(
+            Foundation,
+            "NSActivityUserInitiatedAllowingIdleSystemSleep",
+            _NS_ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SYSTEM_SLEEP,
+        )
+        try:
+            self._activity_token = info.beginActivityWithOptions_reason_(
+                options, MACOS_ACTIVITY_REASON
+            )
+        except Exception as e:
+            logger.warning("Could not begin the App Nap activity: %s", e)
+
+        status_item = getattr(self.icon, "_status_item", None)
+        if status_item is not None:
+            try:
+                status_item.setAutosaveName_(STATUS_ITEM_AUTOSAVE_NAME)
+            except Exception as e:
+                logger.warning("Could not set the status item autosave name: %s", e)
+
+        logger.info(
+            "macOS: automatic/sudden termination disabled; App Nap activity %s.",
+            "held" if self._activity_token is not None else "NOT held",
+        )
+
+    def _end_macos_activity(self) -> None:
+        token, self._activity_token = self._activity_token, None
+        if token is None:
+            return
+        try:
+            import Foundation
+            Foundation.NSProcessInfo.processInfo().endActivity_(token)
+        except Exception as e:
+            logger.debug("Could not end the App Nap activity: %s", e)
 
     def _on_tray_ready(self, icon) -> None:
         """
@@ -1399,4 +1585,5 @@ class GSpotApp:
 
     def run(self) -> None:
         """Runs the pystray main loop; polling starts once the tray is ready."""
+        self._configure_macos_lifecycle()
         self.icon.run(setup=self._on_tray_ready)

@@ -8,11 +8,14 @@ display; those paths never import the tray or pystray.
 """
 
 import argparse
+import atexit
 import logging
 import logging.handlers
 import os
+import signal
 import sys
-from typing import List, Optional
+import threading
+from typing import Callable, List, Optional
 
 from gspot import __app_name__, __version__
 from gspot.config import DEFAULT_CHECK_INTERVAL_SECONDS
@@ -23,6 +26,9 @@ from gspot.instance_lock import LOCK_FILE_NAME, SingleInstanceLock, read_holder_
 from gspot.settings import get_config_dir
 
 logger = logging.getLogger("gspot.cli")
+
+# Signals that stop the tray cleanly (and are logged). POSIX only.
+TERMINATION_SIGNAL_NAMES = ("SIGTERM", "SIGHUP")
 
 LOG_FILE_NAME = "gspot.log"
 LOG_MAX_BYTES = 2_000_000
@@ -176,16 +182,99 @@ def make_log_file_handler(path: str) -> logging.Handler:
     )
 
 
-def _configure_tray_logging(debug: bool) -> None:
-    import threading
+def _ignore_signal_in_python(signum, frame) -> None:
+    """
+    The Python-level handler for TERMINATION_SIGNAL_NAMES. Its only job is to
+    replace the default action (die at once); the watcher thread started by
+    install_termination_logging does the logging and the shutdown.
+    """
 
+
+def install_termination_logging(on_signal: Callable[[int], None]) -> Callable[[], None]:
+    """
+    Logs SIGTERM/SIGHUP to gspot.log and hands them to on_signal straight away.
+
+    A Python signal handler only runs when the main thread next executes
+    Python, and in tray mode the main thread sits in the Cocoa run loop,
+    possibly for minutes: long past launchd's grace period before SIGKILL.
+    With set_wakeup_fd the C-level handler writes the signal number to a pipe
+    the moment the signal arrives; a watcher thread reads it, logs it and
+    calls on_signal. Must be called on the main thread. Returns a function
+    that undoes it. Installs nothing on Windows.
+    """
+    signals = {
+        getattr(signal, name) for name in TERMINATION_SIGNAL_NAMES if hasattr(signal, name)
+    }
+    if sys.platform == "win32" or not signals:
+        return lambda: None
+
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    try:
+        previous_wakeup_fd = signal.set_wakeup_fd(write_fd)
+    except ValueError:
+        os.close(read_fd)
+        os.close(write_fd)
+        logger.debug("Signal logging not installed: not on the main thread.")
+        return lambda: None
+    previous_handlers = {
+        signum: signal.signal(signum, _ignore_signal_in_python) for signum in signals
+    }
+
+    def watch() -> None:
+        while True:
+            try:
+                data = os.read(read_fd, 64)
+            except OSError:
+                return
+            if not data:
+                return  # write end closed: uninstalled
+            for signum in data:
+                if signum in signals:
+                    logger.warning(
+                        "Received %s (pid %d); shutting down.",
+                        signal.Signals(signum).name, os.getpid(),
+                    )
+                    on_signal(signum)
+
+    watcher = threading.Thread(target=watch, daemon=True, name="gspot-signals")
+    watcher.start()
+
+    def uninstall() -> None:
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
+        signal.set_wakeup_fd(previous_wakeup_fd)
+        os.close(write_fd)
+        watcher.join(timeout=2)
+        os.close(read_fd)
+
+    return uninstall
+
+
+_exit_logging_registered = False
+
+
+def _log_process_exit() -> None:
+    logger.info("%s process exiting (pid %d).", __app_name__, os.getpid())
+
+
+def _register_exit_logging() -> None:
+    """One "process exiting" line per run, so the log shows every clean exit."""
+    global _exit_logging_registered
+    if not _exit_logging_registered:
+        atexit.register(_log_process_exit)
+        _exit_logging_registered = True
+
+
+def _configure_tray_logging(debug: bool) -> None:
     log_dir = get_config_dir()
     os.makedirs(log_dir, exist_ok=True)
 
     logging.basicConfig(
         level=logging.DEBUG if debug else logging.INFO,
         format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
-        datefmt="%H:%M:%S",
+        # With the date: a time alone can't say which day the tray died.
+        datefmt="%Y-%m-%d %H:%M:%S",
         handlers=[
             make_log_file_handler(os.path.join(log_dir, LOG_FILE_NAME)),
             logging.StreamHandler(sys.stderr) if sys.stderr else logging.NullHandler(),
@@ -218,7 +307,8 @@ def run_tray(args) -> int:
         return 0
 
     try:
-        logger.info("Starting %s v%s...", __app_name__, __version__)
+        logger.info("Starting %s v%s... (pid %d)", __app_name__, __version__, os.getpid())
+        _register_exit_logging()
 
         # Imported here rather than at module scope so that the headless paths
         # never pull in pystray, which raises on a machine with no display.
@@ -227,6 +317,7 @@ def run_tray(args) -> int:
         app = GSpotApp(check_interval=args.interval)
         logger.info("Check interval set to %d seconds.", app.check_interval)
 
+        uninstall_signal_logging = install_termination_logging(app.stop_for_signal)
         try:
             app.run()
         except KeyboardInterrupt:
@@ -234,6 +325,16 @@ def run_tray(args) -> int:
         except Exception:
             logger.critical("Fatal error running app.run()", exc_info=True)
             return 1
+        finally:
+            uninstall_signal_logging()
+
+        if app.exit_signal is not None:
+            # Non-zero, like dying from the signal would have been, so launchd's
+            # KeepAlive restarts it; only Quit from the menu exits 0.
+            code = 128 + app.exit_signal
+            logger.info("%s stopped by signal %d; exiting %d.", __app_name__, app.exit_signal, code)
+            return code
+        logger.info("%s stopped; exiting 0.", __app_name__)
         return 0
     finally:
         lock.release()

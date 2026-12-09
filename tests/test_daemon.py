@@ -163,7 +163,7 @@ class TestTrayStartup(unittest.TestCase):
             probe.release()
 
         with patch("gspot.app.GSpotApp") as app_cls:
-            app_cls.return_value = MagicMock(check_interval=300, run=fake_run)
+            app_cls.return_value = MagicMock(check_interval=300, run=fake_run, exit_signal=None)
             self.assertEqual(cli.run_tray(self.args), 0)
 
         self.assertFalse(seen["second_acquire"])

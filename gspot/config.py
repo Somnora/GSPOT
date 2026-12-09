@@ -30,6 +30,12 @@ SUBPROCESS_TIMEOUT_SECONDS = 15
 # Renew when the access token has fewer than this many minutes left.
 DEFAULT_AUTO_RENEW_THRESHOLD_MINUTES = 10
 
+# Auto-renew asks gcloud for this many minutes more than the threshold. The
+# expiry is floored to whole minutes, so a token with 10m25s left reads as 10m;
+# asking gcloud for exactly 10m then refreshed nothing and was reported as a
+# failed renewal.
+AUTO_RENEW_BUFFER_MINUTES = 2
+
 # Choices offered by the tray's Check Interval and Auto-Renew Threshold
 # submenus. Other values (from --interval or a hand-edited config) still work
 # and show up as "Custom".
@@ -53,6 +59,18 @@ SLOW_CALL_REFRESH_EVERY_N_POLLS = 6
 # tolerance is read as the machine having been suspended.
 WAKE_DETECT_SLICE_SECONDS = 30
 WAKE_JUMP_TOLERANCE_SECONDS = 60
+# After a resume, wait this long before the first check so Wi-Fi and DNS are
+# back; checking at once timed gcloud out into a false "auth expired" alert.
+WAKE_SETTLE_SECONDS = 4
+# When a previously green check fails because an auth command timed out,
+# re-check after this long before believing it and alerting.
+AUTH_TIMEOUT_RETRY_DELAY_SECONDS = 3
+
+# macOS: the reason given when opting out of automatic termination, sudden
+# termination and App Nap, and the name macOS stores the icon's menu bar
+# position under (so a Cmd-dragged position survives restarts).
+MACOS_ACTIVITY_REASON = "G-Spot monitors credentials from the menu bar"
+STATUS_ITEM_AUTOSAVE_NAME = "com.somnora.gspot.statusitem"
 
 # After opening the sign-in terminal, re-check this often until the status
 # turns green (or the window below runs out), so the icon goes green within
@@ -153,6 +171,9 @@ class GSpotStatus:
     error_message: Optional[str] = None
     gcloud_installed: bool = True
     network_reachable: bool = True
+    # A failed auth check that failed by timing out rather than by gcloud
+    # answering "no": worth one retry before alerting.
+    auth_check_timed_out: bool = False
 
     @property
     def account_domain(self) -> Optional[str]:
