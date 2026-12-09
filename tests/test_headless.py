@@ -257,6 +257,56 @@ class TestAllowPartialFlag(unittest.TestCase):
         renew.assert_called_once_with(min_minutes=55, allow_partial=True)
 
 
+class TestFastPath(unittest.TestCase):
+    """--status and --check must never wait on Resource Manager or Billing."""
+
+    SLOW = ("list_recent_projects", "get_billing_snapshot", "list_configurations", "list_accounts")
+
+    def setUp(self):
+        from gspot import gcloud
+        from tests.helpers import config_helper_payload
+
+        gcloud.invalidate_slow_cache()
+        self.addCleanup(gcloud.invalidate_slow_cache)
+        self.slow = {}
+        patches = {
+            "find_gcloud_binary": "/usr/bin/gcloud",
+            "_run_config_helper": config_helper_payload(expiry_minutes=50),
+            "check_adc_auth": (True, "ya29.adc"),
+        }
+        for name in self.SLOW:
+            patches[name] = []
+        for name, value in patches.items():
+            p = patch.object(gcloud, name, return_value=value)
+            mock = p.start()
+            self.addCleanup(p.stop)
+            if name in self.SLOW:
+                self.slow[name] = mock
+
+    def assert_no_slow_calls(self):
+        for name, mock in self.slow.items():
+            self.assertFalse(mock.called, f"{name} was called on the fast path")
+
+    def test_status_skips_slow_calls(self):
+        out = io.StringIO()
+        self.assertEqual(cmd_status(as_json=True, stdout=out), EXIT_OK)
+        self.assertEqual(json.loads(out.getvalue())["state"], "green")
+        self.assert_no_slow_calls()
+
+    def test_check_skips_slow_calls(self):
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(cmd_check(min_minutes=30, stdout=out, stderr=err), EXIT_OK)
+        self.assert_no_slow_calls()
+
+    def test_commands_request_the_fast_path(self):
+        with patch("gspot.headless.fetch_full_status", return_value=make_status()) as fetch:
+            cmd_status(stdout=io.StringIO())
+            cmd_check(min_minutes=30, stdout=io.StringIO(), stderr=io.StringIO())
+        self.assertEqual(fetch.call_count, 2)
+        for call in fetch.call_args_list:
+            self.assertEqual(call.kwargs, {"include_slow": False})
+
+
 class TestStatusOutput(unittest.TestCase):
 
     def _status(self, status, as_json):

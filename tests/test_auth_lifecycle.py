@@ -201,6 +201,7 @@ class TestConnectivity(unittest.TestCase):
         self.assertFalse(is_network_reachable())
 
     @patch("gspot.gcloud.find_gcloud_binary", return_value="/usr/bin/gcloud")
+    @patch("gspot.gcloud._run_config_helper", return_value=None)
     @patch("gspot.gcloud.check_user_auth", return_value=(False, None))
     @patch("gspot.gcloud.check_adc_auth", return_value=(False, None))
     @patch("gspot.gcloud.get_active_project", return_value="proj")
@@ -215,6 +216,7 @@ class TestConnectivity(unittest.TestCase):
         self.assertIn("No network", status.error_message)
 
     @patch("gspot.gcloud.find_gcloud_binary", return_value="/usr/bin/gcloud")
+    @patch("gspot.gcloud._run_config_helper", return_value=None)
     @patch("gspot.gcloud.check_user_auth", return_value=(False, None))
     @patch("gspot.gcloud.check_adc_auth", return_value=(False, None))
     @patch("gspot.gcloud.get_active_project", return_value="proj")

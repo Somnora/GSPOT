@@ -8,8 +8,9 @@ import socket
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from gspot.config import (
     AuthState,
@@ -26,9 +27,45 @@ from gspot.config import (
 
 logger = logging.getLogger(__name__)
 
+# Independent gcloud calls run side by side, at most this many at once. Each is
+# a separate Python process that mostly waits on startup and the network.
+MAX_PARALLEL_GCLOUD_CALLS = 4
+
+# Shown instead of a billing reading when a caller skipped the slow calls.
+BILLING_NOT_CHECKED = "Not checked"
+
+_gcloud_binary_lock = threading.Lock()
+_gcloud_binary_cache: Optional[str] = None
+
 
 def find_gcloud_binary() -> Optional[str]:
-    """Finds the gcloud executable, checking system PATH and standard install paths."""
+    """
+    Finds the gcloud executable, checking system PATH and standard install paths.
+
+    Every gcloud call goes through here, so a found path is cached and only
+    searched for again if it stops existing (an SDK upgrade or uninstall). A
+    miss is never cached: installing gcloud should be noticed on the next poll.
+    """
+    global _gcloud_binary_cache
+    cached = _gcloud_binary_cache
+    if cached and os.path.isfile(cached):
+        return cached
+
+    found = _locate_gcloud_binary()
+    with _gcloud_binary_lock:
+        _gcloud_binary_cache = found
+    return found
+
+
+def _reset_gcloud_binary_cache() -> None:
+    """Forgets the cached gcloud path (for tests)."""
+    global _gcloud_binary_cache
+    with _gcloud_binary_lock:
+        _gcloud_binary_cache = None
+
+
+def _locate_gcloud_binary() -> Optional[str]:
+    """Searches PATH, then the standard install locations, for gcloud."""
     which_path = shutil.which("gcloud")
     if which_path:
         return which_path
@@ -99,6 +136,79 @@ def run_gcloud_command(args: List[str], timeout: int = SUBPROCESS_TIMEOUT_SECOND
         return -3, "", str(e)
 
 
+def _run_parallel(calls: Dict[str, Callable[[], Any]]) -> Dict[str, Any]:
+    """
+    Runs independent zero-argument calls concurrently; returns results by name.
+
+    A fresh pool per call keeps nested use (fetch_full_status -> slow values)
+    free of pool-starvation deadlocks. An exception in any call propagates,
+    exactly as it would have run sequentially.
+    """
+    if not calls:
+        return {}
+    if len(calls) == 1:
+        name, fn = next(iter(calls.items()))
+        return {name: fn()}
+
+    workers = min(MAX_PARALLEL_GCLOUD_CALLS, len(calls))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gspot-gcloud") as pool:
+        futures = {name: pool.submit(fn) for name, fn in calls.items()}
+        return {name: future.result() for name, future in futures.items()}
+
+
+def _run_config_helper(min_expiry_minutes: int = 0) -> Optional[Dict[str, Any]]:
+    """
+    Runs `gcloud config config-helper --format=json` once and parses it.
+
+    One call reports the active project and account, a working access token
+    and its expiry - work that otherwise takes four separate gcloud processes.
+    Returns None when the command fails (typically: no usable credential) or
+    prints something that is not a JSON object.
+    """
+    args = ["config", "config-helper", "--format=json"]
+    if min_expiry_minutes > 0:
+        args.append(f"--min-expiry={min_expiry_minutes}m")
+
+    code, stdout, stderr = run_gcloud_command(args)
+    if code != 0 or not stdout:
+        logger.debug("config-helper unavailable (code=%s): %s", code, stderr)
+        return None
+    try:
+        data = json.loads(stdout)
+    except ValueError as e:
+        logger.debug("Could not parse config-helper output: %s", e)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _helper_section(data: Dict[str, Any], *path: str) -> Dict[str, Any]:
+    """Walks nested dicts in config-helper output, yielding {} for anything missing."""
+    node: Any = data
+    for key in path:
+        node = node.get(key) if isinstance(node, dict) else None
+    return node if isinstance(node, dict) else {}
+
+
+def _helper_core_property(data: Dict[str, Any], name: str) -> Optional[str]:
+    """A core/<name> property from config-helper output, or None if absent."""
+    value = _helper_section(data, "configuration", "properties", "core").get(name)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _helper_has_token(data: Dict[str, Any]) -> bool:
+    """True when config-helper produced a plausible access token."""
+    token = _helper_section(data, "credential").get("access_token")
+    return isinstance(token, str) and len(token) > 10
+
+
+def _helper_expiry_minutes(data: Dict[str, Any]) -> Optional[int]:
+    """Minutes left on the config-helper credential, or None if not reported."""
+    expiry = _helper_section(data, "credential").get("token_expiry")
+    return _parse_expiry_to_minutes(expiry) if isinstance(expiry, str) else None
+
+
 def check_user_auth() -> Tuple[bool, Optional[str]]:
     """Checks if User Authentication access token is valid and returns (is_valid, token)."""
     code, stdout, _ = run_gcloud_command(["auth", "print-access-token"])
@@ -161,22 +271,11 @@ def get_credential_expiry_minutes(min_expiry_minutes: int = 0) -> Optional[int]:
     a non-zero min_expiry_minutes makes gcloud refresh the credential when it
     has less than that left, which is what actually powers auto-renew.
     """
-    args = ["config", "config-helper", "--format=json"]
-    if min_expiry_minutes > 0:
-        args.append(f"--min-expiry={min_expiry_minutes}m")
-
-    code, stdout, stderr = run_gcloud_command(args)
-    if code == 0 and stdout:
-        try:
-            data = json.loads(stdout)
-            expiry = (data.get("credential") or {}).get("token_expiry", "")
-            minutes = _parse_expiry_to_minutes(expiry)
-            if minutes is not None:
-                return minutes
-        except (ValueError, AttributeError) as e:
-            logger.debug("Could not parse config-helper output: %s", e)
-    else:
-        logger.debug("config-helper unavailable (code=%s): %s", code, stderr)
+    data = _run_config_helper(min_expiry_minutes)
+    if data is not None:
+        minutes = _helper_expiry_minutes(data)
+        if minutes is not None:
+            return minutes
 
     return _get_adc_file_expiry_minutes()
 
@@ -222,13 +321,17 @@ def renew_credentials(
     alive; once the Workspace session length is exceeded, nothing short of an
     interactive login helps.
     """
-    minutes_before = get_credential_expiry_minutes()
-
-    # config-helper with --min-expiry performs the refresh for user credentials.
-    minutes_after = get_credential_expiry_minutes(min_expiry_minutes=threshold_minutes)
+    def refresh_user() -> Tuple[Optional[int], Optional[int]]:
+        before = get_credential_expiry_minutes()
+        # config-helper with --min-expiry performs the refresh for user credentials.
+        after = get_credential_expiry_minutes(min_expiry_minutes=threshold_minutes)
+        return before, after
 
     # ADC has no config-helper equivalent, but printing the token refreshes it.
-    adc_ok, _ = check_adc_auth()
+    # It shares nothing with the user refresh, so the two run side by side.
+    results = _run_parallel({"user": refresh_user, "adc": check_adc_auth})
+    minutes_before, minutes_after = results["user"]
+    adc_ok, _ = results["adc"]
 
     if minutes_after is None:
         user_renewed = False
@@ -322,22 +425,39 @@ def set_active_account(account: str) -> Tuple[bool, str]:
 
 
 def list_recent_projects(limit: int = 5) -> List[Tuple[str, str]]:
-    """Lists recent GCP projects available to the authenticated account."""
+    """
+    Lists recent GCP projects available to the authenticated account.
+
+    Parsed from JSON rather than split on whitespace, so a display name with
+    tabs or odd spacing can't bleed into the project ID.
+    """
     code, stdout, _ = run_gcloud_command([
         "projects", "list",
         f"--limit={limit}",
-        "--format=value(projectId,name)"
+        "--format=json(projectId,name)",
     ])
     if code != 0 or not stdout:
         return []
 
+    try:
+        entries = json.loads(stdout)
+    except ValueError as e:
+        logger.debug("Could not parse gcloud projects list output: %s", e)
+        return []
+    if not isinstance(entries, list):
+        return []
+
     projects = []
-    for line in stdout.splitlines():
-        parts = line.split(None, 1)
-        if len(parts) == 2:
-            projects.append((parts[0].strip(), parts[1].strip()))
-        elif len(parts) == 1:
-            projects.append((parts[0].strip(), parts[0].strip()))
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        project_id = entry.get("projectId")
+        if not isinstance(project_id, str) or not project_id.strip():
+            continue
+        project_id = project_id.strip()
+        name = entry.get("name")
+        name = name.strip() if isinstance(name, str) and name.strip() else project_id
+        projects.append((project_id, name))
     return projects
 
 
@@ -378,12 +498,25 @@ def activate_configuration(config_name: str) -> Tuple[bool, str]:
     return False, stderr or stdout or f"Failed to activate configuration {config_name}"
 
 
+def get_gcloud_config_dir() -> str:
+    """
+    Returns gcloud's configuration directory.
+
+    CLOUDSDK_CONFIG relocates the whole directory - credentials, configurations
+    and the ADC file - so it has to win over the platform default.
+    """
+    override = os.environ.get("CLOUDSDK_CONFIG")
+    if override:
+        return os.path.expanduser(override)
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(appdata, "gcloud")
+    return os.path.expanduser("~/.config/gcloud")
+
+
 def get_default_adc_path() -> str:
     """Returns the default file path where gcloud stores Application Default Credentials."""
-    if sys.platform == "win32":
-        appdata = os.environ.get("APPDATA", os.path.expanduser("~"))
-        return os.path.join(appdata, "gcloud", "application_default_credentials.json")
-    return os.path.expanduser("~/.config/gcloud/application_default_credentials.json")
+    return os.path.join(get_gcloud_config_dir(), "application_default_credentials.json")
 
 
 def get_effective_adc_path() -> str:
@@ -576,9 +709,14 @@ def _fetch_slow_values(
     # behind a network round-trip. Configurations are a local file read, and
     # switching away from an expired profile is exactly what a signed-out user
     # needs to do, so they are listed regardless of auth.
-    recent = list_recent_projects(limit=5) if authed else []
-    configs = list_configurations()
-    billing = get_billing_snapshot(project) if authed else "Auth required"
+    calls: Dict[str, Callable[[], Any]] = {"configurations": list_configurations}
+    if authed:
+        calls["recent_projects"] = lambda: list_recent_projects(limit=5)
+        calls["billing"] = lambda: get_billing_snapshot(project)
+    results = _run_parallel(calls)
+    recent = results.get("recent_projects", [])
+    configs = results["configurations"]
+    billing = results.get("billing", "Auth required")
 
     with _slow_cache_lock:
         _slow_cache = {
@@ -593,12 +731,64 @@ def _fetch_slow_values(
     return recent, configs, billing
 
 
-def fetch_full_status(force_slow_refresh: bool = False) -> GSpotStatus:
+def _resolve_core_values(
+    helper: Optional[Dict[str, Any]],
+) -> Tuple[str, str, bool, Optional[int]]:
+    """
+    Returns (project, account, user_auth, expiry_minutes) from config-helper
+    output, running the single-purpose commands only for what it didn't give.
+    """
+    project: Optional[str] = None
+    account: Optional[str] = None
+    user_auth: Optional[bool] = None
+    expiry: Optional[int] = None
+
+    if helper is not None:
+        project = _helper_core_property(helper, "project")
+        account = _helper_core_property(helper, "account")
+        if _helper_has_token(helper):
+            user_auth = True
+            expiry = _helper_expiry_minutes(helper)
+
+    fallbacks: Dict[str, Callable[[], Any]] = {}
+    if project is None:
+        fallbacks["project"] = get_active_project
+    if account is None:
+        fallbacks["account"] = get_active_account
+    if user_auth is None:
+        fallbacks["user"] = check_user_auth
+    if fallbacks:
+        logger.debug("config-helper omitted %s; asking gcloud directly", ", ".join(fallbacks))
+    results = _run_parallel(fallbacks)
+
+    if "project" in results:
+        project = results["project"]
+    if "account" in results:
+        account = results["account"]
+    if "user" in results:
+        user_auth = results["user"][0]
+        if user_auth and helper is None:
+            # config-helper failed but a token came back anyway, so the
+            # failure was transient: give the expiry read one more go.
+            expiry = get_credential_expiry_minutes()
+
+    return project, account, bool(user_auth), expiry
+
+
+def fetch_full_status(
+    force_slow_refresh: bool = False,
+    include_slow: bool = True,
+) -> GSpotStatus:
     """
     Performs a full health check across gcloud installation, auth, project, and billing.
 
     Auth and expiry are re-read every call; the slower project/config/billing
     lookups come from a short-lived cache unless force_slow_refresh is set.
+
+    include_slow=False skips everything a preflight gate doesn't need - recent
+    projects, configurations, billing and the account list - so --status and
+    --check never wait on Resource Manager or the Billing API. Those fields
+    are left empty, and billing_info reads BILLING_NOT_CHECKED.
     """
     binary = find_gcloud_binary()
     if not binary:
@@ -617,15 +807,32 @@ def fetch_full_status(force_slow_refresh: bool = False) -> GSpotStatus:
             gcloud_installed=False,
         )
 
-    user_auth, _user_token = check_user_auth()
-    adc_auth, _adc_token = check_adc_auth()
-    project = get_active_project()
-    account = get_active_account()
-    expiry_minutes = get_credential_expiry_minutes() if (user_auth or adc_auth) else None
-    recent, configs, billing = _fetch_slow_values(
-        project, account, authed=(user_auth or adc_auth), force=force_slow_refresh
-    )
-    accounts = list_accounts()
+    # Round one: everything that doesn't depend on anything else, in parallel.
+    first_round: Dict[str, Callable[[], Any]] = {
+        "helper": _run_config_helper,
+        "adc": check_adc_auth,
+    }
+    if include_slow:
+        first_round["accounts"] = list_accounts
+    first = _run_parallel(first_round)
+
+    adc_auth = first["adc"][0]
+    project, account, user_auth, expiry_minutes = _resolve_core_values(first["helper"])
+    authed = user_auth or adc_auth
+    if not authed:
+        expiry_minutes = None
+    elif expiry_minutes is None:
+        # As before: with no expiry from gcloud, fall back to the ADC file.
+        expiry_minutes = _get_adc_file_expiry_minutes()
+
+    # Round two: the slow calls, which need the project and auth state.
+    if include_slow:
+        recent, configs, billing = _fetch_slow_values(
+            project, account, authed=authed, force=force_slow_refresh
+        )
+        accounts = first["accounts"]
+    else:
+        recent, configs, billing, accounts = [], [], BILLING_NOT_CHECKED, []
 
     adc_path = get_effective_adc_path()
     adc_exists = os.path.isfile(adc_path)

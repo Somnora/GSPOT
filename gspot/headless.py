@@ -63,7 +63,9 @@ def cmd_status(
 ) -> int:
     """Prints the current status. Always exits 0 - reporting is not gating."""
     out = stdout if stdout is not None else sys.stdout
-    status = fetch_full_status()
+    # Nothing printed here needs projects, configurations, billing or the
+    # account list, so skip those network round-trips entirely.
+    status = fetch_full_status(include_slow=False)
 
     if as_json:
         print(json.dumps(_status_payload(status), indent=2), file=out)
@@ -104,7 +106,9 @@ def cmd_check(
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
 
-    status = fetch_full_status()
+    # A preflight gate runs before every agent session; it needs auth state
+    # and expiry only, never Resource Manager or the Billing API.
+    status = fetch_full_status(include_slow=False)
 
     if not status.gcloud_installed:
         print("gcloud CLI not found on PATH", file=err)

@@ -33,6 +33,9 @@ class TestSlowCallCache(unittest.TestCase):
 
         patches = {
             "find_gcloud_binary": "/usr/bin/gcloud",
+            # No config-helper: project/account/auth come from the per-field
+            # fallbacks below, which these tests drive directly.
+            "_run_config_helper": None,
             "check_user_auth": (True, "tok"),
             "check_adc_auth": (True, "tok"),
             "get_active_project": "proj-a",
