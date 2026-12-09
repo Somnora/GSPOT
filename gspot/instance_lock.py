@@ -14,13 +14,19 @@ LOCK_FILE_NAME = "gspot.lock"
 if sys.platform == "win32":
     import msvcrt
 
+    # Windows byte-range locks are mandatory: a locked byte can't be read
+    # through any other handle, even one in the same process. So the lock sits
+    # well past the PID text, leaving read_holder_pid able to read it while
+    # the lock is held. Windows allows locking beyond the end of a file.
+    _LOCK_OFFSET = 4096
+
     def _lock_fd(fd: int) -> None:
         # Locks one byte; raises OSError at once if another process holds it.
-        os.lseek(fd, 0, os.SEEK_SET)
+        os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
 
     def _unlock_fd(fd: int) -> None:
-        os.lseek(fd, 0, os.SEEK_SET)
+        os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
 else:

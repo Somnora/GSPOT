@@ -1,4 +1,4 @@
-name: Build & Release macOS DMG
+name: Build & Release
 
 on:
   push:
@@ -9,11 +9,17 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   build-macos:
+    name: Build macOS .dmg
+    needs: test
     runs-on: macos-latest
+    timeout-minutes: 30
 
     steps:
       - name: Check out repository
@@ -22,38 +28,107 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pyinstaller
+          pip install -r requirements.txt pyinstaller
 
-      - name: Generate macOS .icns Icon
-        run: |
-          python scripts/generate_icns.py
+      - name: Generate macOS .icns icon
+        run: python scripts/generate_icns.py
 
-      - name: Build G-Spot.app with PyInstaller
-        run: |
-          pyinstaller G-Spot.spec --noconfirm --clean
+      - name: Build G-Spot.app
+        run: pyinstaller G-Spot.spec --noconfirm --clean
 
-      - name: Package .dmg Installer
-        run: |
-          chmod +x scripts/build_dmg.sh
-          bash scripts/build_dmg.sh
+      - name: Smoke-test the app bundle
+        run: dist/G-Spot.app/Contents/MacOS/G-Spot --version
 
-      - name: Upload DMG Artifact
+      - name: Package .dmg
+        run: bash scripts/build_dmg.sh
+
+      - name: Upload .dmg
         uses: actions/upload-artifact@v4
         with:
           name: G-Spot-macOS-DMG
-          path: dist/*.dmg
+          path: dist/G-Spot-*.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows .exe
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build GSPOT-<version>-windows.exe
+        run: pyinstaller GSPOT-Windows.spec --noconfirm --clean
+
+      - name: Smoke-test the executable
+        shell: pwsh
+        # A windowed PyInstaller build that fails at startup shows a modal
+        # error box and waits; the timeout keeps that from hanging the job.
+        timeout-minutes: 3
+        run: |
+          $exe = Get-ChildItem dist\GSPOT-*-windows.exe | Select-Object -First 1
+          if (-not $exe) { throw "dist\GSPOT-<version>-windows.exe was not built" }
+          $proc = Start-Process -FilePath $exe.FullName -ArgumentList '--version' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "$($exe.Name) --version exited with $($proc.ExitCode)" }
+          Write-Host "$($exe.Name) started and exited cleanly"
+
+      - name: Upload .exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: GSPOT-Windows-EXE
+          path: dist/GSPOT-*-windows.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check the tag matches gspot.__version__
+        run: |
+          version="$(sed -nE 's/^__version__ = "([^"]+)"/\1/p' gspot/__init__.py)"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match gspot.__version__ (${version}); bump gspot/__init__.py or retag."
+            exit 1
+          fi
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.dmg
+          files: |
+            dist/G-Spot-*.dmg
+            dist/GSPOT-*-windows.exe
+          fail_on_unmatched_files: true
           generate_release_notes: true
           draft: false
           prerelease: false

@@ -30,14 +30,14 @@ if not exist "assets\icon.ico" (
     python scripts\generate_ico.py
 )
 
-echo [4/4] Building standalone Windows GSPOT.exe with PyInstaller...
+echo [4/4] Building standalone GSPOT-^<version^>-windows.exe with PyInstaller...
 pyinstaller GSPOT-Windows.spec --noconfirm --clean
 
 if %ERRORLEVEL% equ 0 (
     echo.
     echo ===================================================
     echo   BUILD SUCCESSFUL!
-    echo   Output binary: dist\GSPOT.exe
+    echo   Output binary: dist\GSPOT-^<version^>-windows.exe
     echo ===================================================
 ) else (
     echo.

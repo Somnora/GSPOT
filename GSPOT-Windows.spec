@@ -1,18 +1,30 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller specification file for building standalone Windows GSPOT.exe."""
+"""PyInstaller spec for the standalone Windows executable, GSPOT-<version>-windows.exe."""
 
 import os
+import re
 
 block_cipher = None
+
+
+def _read_version():
+    """gspot.__version__, read from source so the spec never needs updating."""
+    with open(os.path.join(SPECPATH, 'gspot', '__init__.py'), encoding='utf-8') as f:
+        match = re.search(r'^__version__\s*=\s*[\'"]([^\'"]+)[\'"]', f.read(), re.M)
+    if not match:
+        raise SystemExit('Could not read __version__ from gspot/__init__.py')
+    return match.group(1)
+
+
+VERSION = _read_version()
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[
-        ('assets', 'assets'),
-        ('gspot', 'gspot'),
-    ],
+    # Nothing to bundle: the gspot package is collected as code by the
+    # analysis, and the tray icons are drawn at runtime with Pillow.
+    datas=[],
     hiddenimports=[
         'pystray',
         'pystray._win32',
@@ -45,7 +57,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name='GSPOT',
+    name=f'GSPOT-{VERSION}-windows',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

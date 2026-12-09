@@ -1,15 +1,30 @@
 # -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller spec for the macOS G-Spot.app bundle."""
+
+import os
+import re
 
 block_cipher = None
+
+
+def _read_version():
+    """gspot.__version__, read from source so the spec never needs updating."""
+    with open(os.path.join(SPECPATH, 'gspot', '__init__.py'), encoding='utf-8') as f:
+        match = re.search(r'^__version__\s*=\s*[\'"]([^\'"]+)[\'"]', f.read(), re.M)
+    if not match:
+        raise SystemExit('Could not read __version__ from gspot/__init__.py')
+    return match.group(1)
+
+
+VERSION = _read_version()
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[
-        ('assets', 'assets'),
-        ('gspot', 'gspot'),
-    ],
+    # Nothing to bundle: the gspot package is collected as code by the
+    # analysis, and the tray icons are drawn at runtime with Pillow.
+    datas=[],
     hiddenimports=[
         'pystray',
         'pystray._darwin',
@@ -72,8 +87,8 @@ app = BUNDLE(
         'CFBundleName': 'G-Spot',
         'CFBundleDisplayName': 'G-Spot',
         'CFBundleIdentifier': 'com.somnora.gspot',
-        'CFBundleVersion': '1.0.1',
-        'CFBundleShortVersionString': '1.0.1',
+        'CFBundleVersion': VERSION,
+        'CFBundleShortVersionString': VERSION,
         'LSUIElement': True,
         'NSHighResolutionCapable': True,
         'NSHumanReadableCopyright': 'Copyright © 2026 Somnora. MIT License.',

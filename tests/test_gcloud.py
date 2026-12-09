@@ -351,7 +351,9 @@ class TestCloudsdkConfig(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True), patch("sys.platform", "linux"):
             self.assertEqual(
                 gcloud.get_default_adc_path(),
-                os.path.expanduser("~/.config/gcloud/application_default_credentials.json"),
+                os.path.join(
+                    os.path.expanduser("~/.config/gcloud"), "application_default_credentials.json"
+                ),
             )
 
     def test_google_application_credentials_still_wins(self):
